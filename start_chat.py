@@ -606,6 +606,14 @@ def ui():
       closeSidebar();
     }}
 
+    async function postChatPayload(payload) {{
+      return fetch('/api/chat', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify(payload)
+      }});
+    }}
+
     async function sendMsg(e) {{
       e.preventDefault();
       const inp = document.getElementById('inp');
@@ -634,11 +642,11 @@ def ui():
       box.scrollTop = box.scrollHeight;
 
       try {{
-        const res = await fetch('/api/chat', {{
-          method: 'POST',
-          headers: {{'Content-Type': 'application/json'}},
-          body: JSON.stringify({{conv_id: currentConv, message: text, image_data: img}})
-        }});
+        let res = await postChatPayload({{conv_id: currentConv, message: text, image_data: img}});
+        if (res.status === 404 && currentConv) {{
+          currentConv = null;
+          res = await postChatPayload({{conv_id: null, message: text, image_data: img}});
+        }}
         const data = await res.json();
         currentConv = data.conv_id || currentConv;
         const replyText = data.reply || data.detail || 'Error';
@@ -703,11 +711,11 @@ async def chat(req: ChatIn):
     title = (req.message or "Media chat")[:35]
     if not conv_id:
         conv_id = str(uuid.uuid4())
-        conn.execute("INSERT INTO convs VALUES (?, ?, '', ?)", (conv_id, title, now))
+    conn.execute(
+        "INSERT OR IGNORE INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?)",
+        (conv_id, title, now),
+    )
     row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(404, "Not found")
     conn.execute(
         "INSERT INTO msgs VALUES (?, ?, 'user', ?, NULL, ?, ?)",
         (str(uuid.uuid4()), conv_id, req.message, req.image_data, now),
@@ -721,7 +729,7 @@ async def chat(req: ChatIn):
         for r in reversed(recent)
         if not looks_arabic_heavy(r["content"] or "") and not looks_repeat_loop(r["content"] or "")
     )
-    clean_summary = sanitize_summary(row["summary"])
+    clean_summary = sanitize_summary(row["summary"] if row else "")
     prompt = (
         f"Summary: {clean_summary}\nRecent:\n{hist}\nUser: {req.message or 'Analyze the attached image.'}"
         if clean_summary
