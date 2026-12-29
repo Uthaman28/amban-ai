@@ -6,6 +6,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -27,6 +28,7 @@ app = FastAPI()
 CACHED_GEMINI_MODEL: str | None = None
 CACHED_GROQ_MODEL: str | None = None
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+REPEAT_LOOP_RE = re.compile(r"(.{2,6})\1{6,}")
 
 
 def db():
@@ -76,9 +78,15 @@ def looks_arabic_heavy(text: str) -> bool:
     return arabic_chars >= 8 and arabic_chars > len(text) * 0.15
 
 
+def looks_repeat_loop(text: str) -> bool:
+    if not text:
+        return False
+    return bool(REPEAT_LOOP_RE.search(text))
+
+
 def sanitize_summary(summary: str | None) -> str:
     s = (summary or "").strip()
-    if not s or looks_arabic_heavy(s):
+    if not s or looks_arabic_heavy(s) or looks_repeat_loop(s):
         return ""
     return s
 
@@ -97,7 +105,7 @@ async def pick_gemini_model(key: str) -> str:
         )
         r.raise_for_status()
         models = r.json().get("models", [])
-        for pref in ("gemini-2.0-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"):
+        for pref in ("gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash"):
             for m in models:
                 name = m.get("name", "").removeprefix("models/")
                 methods = m.get("supportedGenerationMethods", [])
@@ -162,7 +170,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
     if not key or "ഇവിടെ" in key:
         raise RuntimeError("Missing GROQ_API_KEY")
     model = await pick_groq_model(key)
-    async with httpx.AsyncClient(timeout=18) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=10.0)) as client:
         for attempt in range(2):
             r = await client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -182,7 +190,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
                 continue
             r.raise_for_status()
             reply = r.json()["choices"][0]["message"]["content"]
-            if looks_arabic_heavy(reply) and attempt == 0 and not os.getenv("GROQ_MODEL"):
+            if (looks_arabic_heavy(reply) or looks_repeat_loop(reply)) and attempt == 0 and not os.getenv("GROQ_MODEL"):
                 CACHED_GROQ_MODEL = "llama-3.1-8b-instant"
                 model = "llama-3.1-8b-instant"
                 continue
@@ -210,15 +218,15 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
     }
-    async with httpx.AsyncClient(timeout=25) as client:
-        for attempt in range(2):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0)) as client:
+        for attempt in range(3):
             r = await client.post(url, json=payload)
-            if r.status_code in (404, 503) and attempt == 0:
+            if r.status_code in (404, 429, 503) and attempt < 2:
                 if r.status_code == 404:
                     CACHED_GEMINI_MODEL = None
                     model = await pick_gemini_model(key)
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(1.5 * (attempt + 1))
                 continue
             r.raise_for_status()
             return r.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -252,7 +260,7 @@ async def update_rolling_summary(conv_id: str, current_summary: str, recent_rows
     clean_msgs = [
         f"{r['role']}: {r['content'][:200]}"
         for r in reversed(recent_rows)
-        if not looks_arabic_heavy(r["content"] or "")
+        if not looks_arabic_heavy(r["content"] or "") and not looks_repeat_loop(r["content"] or "")
     ]
     if not clean_msgs:
         return
@@ -458,6 +466,22 @@ def ui():
       }});
     }}
 
+    function compressDataUrl(dataUrl, maxW = 1024, quality = 0.75) {{
+      return new Promise(resolve => {{
+        const img = new Image();
+        img.onload = () => {{
+          const scale = Math.min(1, maxW / (img.width || maxW));
+          const c = document.createElement('canvas');
+          c.width = Math.round((img.width || maxW) * scale);
+          c.height = Math.round((img.height || maxW) * scale);
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          resolve(c.toDataURL('image/jpeg', quality));
+        }};
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      }});
+    }}
+
     function setImage(dataUrl) {{
       pendingImage = dataUrl;
       const bar = document.getElementById('previewBar');
@@ -471,7 +495,7 @@ def ui():
       const f = e.target.files && e.target.files[0];
       if (!f) return;
       const r = new FileReader();
-      r.onload = () => setImage(r.result);
+      r.onload = async () => setImage(await compressDataUrl(r.result));
       r.readAsDataURL(f);
     }}
 
@@ -485,13 +509,13 @@ def ui():
       }}
     }}
 
-    function capturePhoto() {{
+    async function capturePhoto() {{
       const video = document.getElementById('camVideo');
       const canvas = document.createElement('canvas');
       canvas.width = video.videoWidth || 640;
       canvas.height = video.videoHeight || 480;
       canvas.getContext('2d').drawImage(video, 0, 0);
-      setImage(canvas.toDataURL('image/jpeg', 0.85));
+      setImage(await compressDataUrl(canvas.toDataURL('image/jpeg', 0.85)));
       closeCamera();
     }}
 
@@ -621,7 +645,10 @@ def ui():
         loader.innerHTML = renderAiHtml(replyText, data.provider);
         enhanceCodeBlocks(loader);
       }} catch (err) {{
-        loader.textContent = 'Network error: ' + err;
+        const msg = String(err || '');
+        loader.textContent = msg.includes('Failed to fetch')
+          ? 'Server waking up (cold start). 10-20s kazhinju വീണ്ടും അയക്കുക.'
+          : 'Network error: ' + msg;
       }} finally {{
         inp.disabled = false;
         sendBtn.disabled = false;
@@ -692,7 +719,7 @@ async def chat(req: ChatIn):
     hist = "\n".join(
         f"{r['role']}: {r['content']}"
         for r in reversed(recent)
-        if not looks_arabic_heavy(r["content"] or "")
+        if not looks_arabic_heavy(r["content"] or "") and not looks_repeat_loop(r["content"] or "")
     )
     clean_summary = sanitize_summary(row["summary"])
     prompt = (
@@ -700,9 +727,10 @@ async def chat(req: ChatIn):
         if clean_summary
         else f"Recent:\n{hist}\nUser: {req.message or 'Analyze the attached image.'}"
     )
+    ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
     system_prompt = (
-        f"You are {APP_NAME}. Reply only in simple Malayalam, Manglish, or English. "
-        "Use ``` code blocks for code."
+        f"You are {APP_NAME}. Current time: {ist_now}. Location: Thiruvananthapuram, India. "
+        "Reply only in simple Malayalam, Manglish, or English. Use ``` code blocks for code."
     )
     try:
         reply, provider = await generate(prompt, system_prompt, req.image_data)
