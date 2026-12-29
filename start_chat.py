@@ -85,6 +85,10 @@ def sanitize_summary(summary: str | None) -> str:
 
 async def pick_gemini_model(key: str) -> str:
     global CACHED_GEMINI_MODEL
+    forced = os.getenv("GEMINI_MODEL", "").strip()
+    if forced:
+        CACHED_GEMINI_MODEL = forced
+        return forced
     if CACHED_GEMINI_MODEL:
         return CACHED_GEMINI_MODEL
     async with httpx.AsyncClient(timeout=12) as client:
@@ -93,7 +97,7 @@ async def pick_gemini_model(key: str) -> str:
         )
         r.raise_for_status()
         models = r.json().get("models", [])
-        for pref in ("gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"):
+        for pref in ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"):
             for m in models:
                 name = m.get("name", "").removeprefix("models/")
                 methods = m.get("supportedGenerationMethods", [])
@@ -278,30 +282,37 @@ def ui():
 <html>
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{APP_NAME}</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js" onerror="this.src='https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js'"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <style>
     * {{ box-sizing: border-box; }}
-    body {{ font-family: system-ui, -apple-system, sans-serif; margin: 0; display: flex; height: 100vh; background: #111; color: #eee; }}
-    aside {{ width: 260px; background: #1b1b1b; padding: 12px; border-right: 1px solid #333; display: flex; flex-direction: column; }}
-    #list {{ flex: 1; overflow-y: auto; margin-top: 8px; }}
-    main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; }}
-    #msgs {{ flex: 1; padding: 18px; overflow-y: auto; }}
-    .msg {{ margin: 12px 0; padding: 12px 14px; border-radius: 12px; max-width: 82%; line-height: 1.5; word-wrap: break-word; }}
+    html, body {{ height: 100dvh; margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; }}
+    .app {{ display: flex; height: 100dvh; width: 100%; position: relative; }}
+    aside {{ width: 265px; flex-shrink: 0; background: #1b1b1b; padding: 12px; border-right: 1px solid #333; display: flex; flex-direction: column; z-index: 30; }}
+    .side-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }}
+    .close-side {{ display: none; background: #262626; color: #fff; border: 1px solid #444; border-radius: 6px; padding: 4px 8px; cursor: pointer; }}
+    #newChatBtn {{ display: none; width: 100%; margin-bottom: 8px; }}
+    #list {{ flex: 1; overflow-y: auto; }}
+    main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100dvh; }}
+    .topbar {{ display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #262626; background: #161616; }}
+    .menu-btn {{ background: #222; color: #fff; border: 1px solid #444; border-radius: 8px; padding: 7px 10px; cursor: pointer; font-size: 14px; flex-shrink: 0; }}
+    .brand-title {{ font-weight: 700; font-size: 16px; }}
+    #msgs {{ flex: 1; padding: 14px; overflow-y: auto; -webkit-overflow-scrolling: touch; }}
+    .msg {{ margin: 10px 0; padding: 11px 13px; border-radius: 12px; max-width: 82%; line-height: 1.5; overflow-wrap: anywhere; }}
     .user {{ background: #2563eb; margin-left: auto; white-space: pre-wrap; }}
     .ai {{ background: #222; border: 1px solid #333; }}
     .ai p {{ margin: 0 0 8px 0; }}
     .ai p:last-child {{ margin-bottom: 0; }}
-    .msg img {{ max-width: 280px; max-height: 220px; border-radius: 8px; display: block; margin-bottom: 8px; }}
-    .ai-footer {{ margin-top: 8px; display: flex; align-items: center; gap: 10px; font-size: 11px; color: #9ca3af; }}
+    .msg img {{ max-width: 100%; max-height: 240px; border-radius: 8px; display: block; margin-bottom: 8px; }}
+    .ai-footer {{ margin-top: 8px; display: flex; align-items: center; gap: 10px; font-size: 11px; color: #9ca3af; flex-wrap: wrap; }}
     .speak-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; }}
     .speak-btn:hover {{ background: #10b981; color: #000; }}
-    .conv-row {{ display: flex; align-items: center; gap: 6px; margin-top: 6px; background: #242424; border-radius: 8px; padding: 6px 8px; }}
-    .conv-title {{ flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }}
-    .del-btn {{ background: transparent; color: #f87171; border: 1px solid #522; padding: 3px 7px; border-radius: 6px; cursor: pointer; font-size: 12px; }}
+    .conv-row {{ display: flex; align-items: center; gap: 6px; margin-top: 6px; background: #242424; border-radius: 8px; padding: 7px 8px; }}
+    .conv-title {{ flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }}
+    .del-btn {{ background: transparent; color: #f87171; border: 1px solid #522; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; flex-shrink: 0; }}
     .del-btn:hover {{ background: #7f1d1d; color: #fff; }}
     .code-wrap {{ position: relative; margin: 10px 0; border-radius: 8px; overflow: hidden; border: 1px solid #374151; background: #0d1117; }}
     .copy-btn {{ position: absolute; top: 8px; right: 8px; background: #374151; color: #fff; border: none; border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer; z-index: 2; }}
@@ -313,40 +324,64 @@ def ui():
     .loader span:nth-child(3) {{ animation-delay: 0.3s; }}
     @keyframes bounce {{ 0%, 80%, 100% {{ transform: translateY(0); opacity: 0.4; }} 40% {{ transform: translateY(-6px); opacity: 1; }} }}
     #previewBar {{ display: none; align-items: center; gap: 10px; padding: 8px 12px; background: #191919; border-top: 1px solid #333; }}
-    #previewBar img {{ height: 54px; border-radius: 6px; }}
-    form {{ display: flex; gap: 6px; padding: 10px 12px; border-top: 1px solid #333; background: #161616; align-items: center; }}
-    input[type="text"] {{ flex: 1; padding: 11px 12px; border-radius: 8px; border: 1px solid #444; background: #1b1b1b; color: #fff; min-width: 0; }}
-    .icon-btn {{ padding: 10px; border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; cursor: pointer; font-size: 14px; }}
+    #previewBar img {{ height: 50px; border-radius: 6px; }}
+    form {{ display: flex; gap: 6px; padding: 10px; padding-bottom: calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid #333; background: #161616; align-items: center; }}
+    input[type="text"] {{ flex: 1; padding: 11px 12px; border-radius: 8px; border: 1px solid #444; background: #1b1b1b; color: #fff; min-width: 0; font-size: 15px; }}
+    .icon-btn {{ padding: 10px; border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; cursor: pointer; font-size: 14px; flex-shrink: 0; }}
     .icon-btn.active {{ background: #dc2626; border-color: #ef4444; }}
-    button.primary {{ padding: 10px 14px; border-radius: 8px; border: none; background: #10b981; color: #000; font-weight: bold; cursor: pointer; }}
+    button.primary {{ padding: 10px 13px; border-radius: 8px; border: none; background: #10b981; color: #000; font-weight: 700; cursor: pointer; flex-shrink: 0; }}
     button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
-    #camModal {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.85); z-index: 50; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 16px; }}
-    #camModal video {{ max-width: 92vw; max-height: 65vh; border-radius: 10px; background: #000; }}
-    @media (max-width: 720px) {{ aside {{ width: 165px; }} .msg {{ max-width: 92%; }} }}
+    #backdrop {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 20; }}
+    #camModal {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88); z-index: 60; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 16px; }}
+    #camModal video {{ max-width: 94vw; max-height: 65vh; border-radius: 10px; background: #000; }}
+
+    @media (max-width: 768px) {{
+      aside {{ position: fixed; top: 0; left: 0; bottom: 0; width: 78vw; max-width: 300px; transform: translateX(-100%); transition: transform 0.2s ease; }}
+      aside.open {{ transform: translateX(0); }}
+      #backdrop.open {{ display: block; }}
+      .close-side {{ display: inline-block; }}
+      .msg {{ max-width: 92%; padding: 10px 12px; font-size: 14px; }}
+      .icon-btn {{ padding: 9px; font-size: 13px; }}
+      button.primary {{ padding: 9px 11px; font-size: 13px; }}
+    }}
   </style>
 </head>
 <body>
-  <aside>
-    <div style="font-weight:700;font-size:18px;margin-bottom:10px;">{APP_NAME}</div>
-    <button class="primary" style="width:100%" onclick="newChat()">+ New Chat</button>
-    <div id="list"></div>
-  </aside>
-  <main>
-    <div id="msgs"></div>
-    <div id="previewBar">
-      <img id="previewImg" alt="preview" />
-      <span style="font-size:12px;color:#9ca3af;">Image attached</span>
-      <button type="button" class="del-btn" onclick="clearImage()">Remove</button>
-    </div>
-    <form onsubmit="sendMsg(event)">
-      <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
-      <button type="button" class="icon-btn" title="Upload Media" onclick="document.getElementById('fileInp').click()">📎</button>
-      <button type="button" class="icon-btn" title="Camera" onclick="openCamera()">📷</button>
-      <button id="micBtn" type="button" class="icon-btn" title="Voice Input" onclick="toggleMic()">🎤</button>
-      <input id="inp" type="text" placeholder="Enthenkilum chodikku..." />
-      <button id="sendBtn" class="primary" type="submit">Send</button>
-    </form>
-  </main>
+  <div class="app">
+    <div id="backdrop" onclick="closeSidebar()"></div>
+    <aside id="sidebar">
+      <div class="side-top">
+        <div style="font-weight:700;font-size:17px;">Chats</div>
+        <button class="close-side" type="button" onclick="closeSidebar()">✕</button>
+      </div>
+      <button id="newChatBtn" class="primary" type="button" onclick="newChat()">+ New Chat</button>
+      <div id="list"></div>
+    </aside>
+
+    <main>
+      <div class="topbar">
+        <button class="menu-btn" type="button" onclick="openSidebar()">☰</button>
+        <div class="brand-title">{APP_NAME}</div>
+      </div>
+
+      <div id="msgs"></div>
+
+      <div id="previewBar">
+        <img id="previewImg" alt="preview" />
+        <span style="font-size:12px;color:#9ca3af;">Image attached</span>
+        <button type="button" class="del-btn" onclick="clearImage()">Remove</button>
+      </div>
+
+      <form onsubmit="sendMsg(event)">
+        <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
+        <button type="button" class="icon-btn" title="Upload Media" onclick="document.getElementById('fileInp').click()">📎</button>
+        <button type="button" class="icon-btn" title="Camera" onclick="openCamera()">📷</button>
+        <button id="micBtn" type="button" class="icon-btn" title="Voice Input" onclick="toggleMic()">🎤</button>
+        <input id="inp" type="text" placeholder="Enthenkilum chodikku..." />
+        <button id="sendBtn" class="primary" type="submit">Send</button>
+      </form>
+    </main>
+  </div>
 
   <div id="camModal">
     <video id="camVideo" autoplay playsinline></video>
@@ -362,6 +397,24 @@ def ui():
     let camStream = null;
     let recognition = null;
     let listening = false;
+    let hasMsgsInCurrent = false;
+
+    function openSidebar() {{
+      document.getElementById('sidebar').classList.add('open');
+      document.getElementById('backdrop').classList.add('open');
+      updateNewChatVisibility();
+    }}
+
+    function closeSidebar() {{
+      document.getElementById('sidebar').classList.remove('open');
+      document.getElementById('backdrop').classList.remove('open');
+    }}
+
+    function updateNewChatVisibility() {{
+      const btn = document.getElementById('newChatBtn');
+      const hasSaved = document.querySelectorAll('#list .conv-row').length > 0;
+      btn.style.display = (currentConv || hasMsgsInCurrent || hasSaved) ? 'block' : 'none';
+    }}
 
     function escapeHtml(s) {{
       return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
@@ -476,7 +529,7 @@ def ui():
         const title = document.createElement('div');
         title.className = 'conv-title';
         title.textContent = c.title || 'Untitled';
-        title.onclick = () => openConv(c.id);
+        title.onclick = () => {{ openConv(c.id); closeSidebar(); }};
         const del = document.createElement('button');
         del.className = 'del-btn';
         del.type = 'button';
@@ -484,11 +537,16 @@ def ui():
         del.onclick = (e) => {{ e.stopPropagation(); deleteConv(c.id); }};
         row.appendChild(title); row.appendChild(del); el.appendChild(row);
       }});
+      updateNewChatVisibility();
     }}
 
     async function deleteConv(id) {{
       await fetch(`/api/convs/${{id}}`, {{ method: 'DELETE' }});
-      if (currentConv === id) {{ currentConv = null; document.getElementById('msgs').innerHTML = ''; }}
+      if (currentConv === id) {{
+        currentConv = null;
+        hasMsgsInCurrent = false;
+        document.getElementById('msgs').innerHTML = '';
+      }}
       loadConvs();
     }}
 
@@ -496,6 +554,7 @@ def ui():
       currentConv = id;
       const res = await fetch(`/api/convs/${{id}}/msgs`);
       const msgs = await res.json();
+      hasMsgsInCurrent = msgs.length > 0;
       const box = document.getElementById('msgs');
       box.innerHTML = '';
       msgs.forEach(m => {{
@@ -512,9 +571,16 @@ def ui():
         box.appendChild(d);
       }});
       box.scrollTop = box.scrollHeight;
+      updateNewChatVisibility();
     }}
 
-    function newChat() {{ currentConv = null; document.getElementById('msgs').innerHTML = ''; }}
+    function newChat() {{
+      currentConv = null;
+      hasMsgsInCurrent = false;
+      document.getElementById('msgs').innerHTML = '';
+      updateNewChatVisibility();
+      closeSidebar();
+    }}
 
     async function sendMsg(e) {{
       e.preventDefault();
@@ -527,6 +593,8 @@ def ui():
       clearImage();
       inp.disabled = true;
       sendBtn.disabled = true;
+      hasMsgsInCurrent = true;
+      updateNewChatVisibility();
 
       const box = document.getElementById('msgs');
       const u = document.createElement('div');
