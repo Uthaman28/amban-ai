@@ -97,7 +97,7 @@ async def pick_gemini_model(key: str) -> str:
         )
         r.raise_for_status()
         models = r.json().get("models", [])
-        for pref in ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"):
+        for pref in ("gemini-2.0-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"):
             for m in models:
                 name = m.get("name", "").removeprefix("models/")
                 methods = m.get("supportedGenerationMethods", [])
