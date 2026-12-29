@@ -170,7 +170,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
     if not key or "ഇവിടെ" in key:
         raise RuntimeError("Missing GROQ_API_KEY")
     model = await pick_groq_model(key)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=10.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=8.0)) as client:
         for attempt in range(2):
             r = await client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -218,15 +218,21 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0)) as client:
-        for attempt in range(3):
-            r = await client.post(url, json=payload)
-            if r.status_code in (404, 429, 503) and attempt < 2:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=6.0)) as client:
+        for attempt in range(2):
+            try:
+                r = await client.post(url, json=payload)
+            except httpx.ReadTimeout:
+                if attempt == 0:
+                    await asyncio.sleep(0.8)
+                    continue
+                raise
+            if r.status_code in (404, 429, 503) and attempt == 0:
                 if r.status_code == 404:
                     CACHED_GEMINI_MODEL = None
                     model = await pick_gemini_model(key)
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await asyncio.sleep(1.0)
                 continue
             r.raise_for_status()
             return r.json()["candidates"][0]["content"]["parts"][0]["text"]
@@ -466,7 +472,7 @@ def ui():
       }});
     }}
 
-    function compressDataUrl(dataUrl, maxW = 1024, quality = 0.75) {{
+    function compressDataUrl(dataUrl, maxW = 768, quality = 0.65) {{
       return new Promise(resolve => {{
         const img = new Image();
         img.onload = () => {{
@@ -495,7 +501,7 @@ def ui():
       const f = e.target.files && e.target.files[0];
       if (!f) return;
       const r = new FileReader();
-      r.onload = async () => setImage(await compressDataUrl(r.result));
+      r.onload = async () => setImage(await compressDataUrl(r.result, 768, 0.65));
       r.readAsDataURL(f);
     }}
 
@@ -515,7 +521,7 @@ def ui():
       canvas.width = video.videoWidth || 640;
       canvas.height = video.videoHeight || 480;
       canvas.getContext('2d').drawImage(video, 0, 0);
-      setImage(await compressDataUrl(canvas.toDataURL('image/jpeg', 0.85)));
+      setImage(await compressDataUrl(canvas.toDataURL('image/jpeg', 0.75), 768, 0.65));
       closeCamera();
     }}
 
