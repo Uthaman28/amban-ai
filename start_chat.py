@@ -1,8 +1,10 @@
 import asyncio
 import base64
+import hashlib
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -46,6 +48,11 @@ CACHED_GROQ_MODEL: str | None = None
 LAST_CLEANUP_TS = 0.0
 CLEANUP_INTERVAL_SEC = 6 * 3600
 
+IMAGE_CACHE: dict[str, tuple[float, str, str]] = {}
+IMAGE_CACHE_TTL_SEC = 1800
+_SQLITE_LOCK = threading.Lock()
+_SQLITE_CONN: sqlite3.Connection | None = None
+
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 REPEAT_LOOP_RE = re.compile(r"(.{2,12})\1{4,}")
 PIN_RE = re.compile(r"\b([1-9][0-9]{5})\b")
@@ -60,24 +67,43 @@ class DBConn:
         return sql.replace("?", "%s") if self.is_pg else sql
 
     def execute(self, sql: str, params=()):
+        if not self.is_pg:
+            with _SQLITE_LOCK:
+                cur = self.conn.cursor()
+                cur.execute(self._sql(sql), params)
+                return cur
         cur = self.conn.cursor()
         cur.execute(self._sql(sql), params)
         return cur
 
     def commit(self):
+        if not self.is_pg:
+            with _SQLITE_LOCK:
+                self.conn.commit()
+            return
         self.conn.commit()
 
     def close(self):
-        self.conn.close()
+        if self.is_pg:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
 
 
 def db() -> DBConn:
+    global _SQLITE_CONN
     if USE_PG:
-        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=6)
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=4)
         return DBConn(conn, True)
-    conn = sqlite3.connect(DB_PATH, timeout=6)
-    conn.row_factory = sqlite3.Row
-    return DBConn(conn, False)
+    with _SQLITE_LOCK:
+        if _SQLITE_CONN is None:
+            conn = sqlite3.connect(DB_PATH, timeout=6, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            _SQLITE_CONN = conn
+        return DBConn(_SQLITE_CONN, False)
 
 
 def _row_val(row, key: str, default=""):
@@ -220,9 +246,22 @@ def wants_image_gen(text: str) -> str | None:
     return None
 
 
+def enhance_image_prompt(prompt: str) -> str:
+    base = " ".join((prompt or "").split()).strip()
+    if not base:
+        return "photorealistic landscape in Kerala at golden hour, crisp focus, natural lighting"
+    low = base.lower()
+    style_hint = "photorealistic, sharp focus, balanced composition, natural lighting, no text, no watermark"
+    if any(k in low for k in ("logo", "icon", "ui", "poster", "vector")):
+        style_hint = "clean vector graphic design, high contrast, centered composition, sharp edges, no messy text"
+    elif any(k in low for k in ("anime", "manga", "cartoon", "sketch", "illustration")):
+        style_hint = "detailed illustration, cohesive color palette, clean linework, no watermark"
+    return f"{base}, {style_hint}"[:500]
+
+
 async def fetch_pincode_info(pin: str) -> str:
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=4.5) as client:
             r = await client.get(f"https://api.postalpincode.in/pincode/{pin}")
             r.raise_for_status()
             data = r.json() or []
@@ -242,16 +281,14 @@ async def fetch_postoffice_by_name(place: str) -> str:
     if not q:
         return ""
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=4.5) as client:
             r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}")
             r.raise_for_status()
             data = r.json() or []
             if not data or data[0].get("Status") != "Success":
                 return ""
             offices = data[0].get("PostOffice") or []
-            items = []
-            for o in offices[:6]:
-                items.append(f"{o.get('Name')} ({o.get('District')}, {o.get('State')}) - PIN {o.get('Pincode')}")
+            items = [f"{o.get('Name')} ({o.get('District')}, {o.get('State')}) - PIN {o.get('Pincode')}" for o in offices[:6]]
             return "Verified India Post Offices: " + " | ".join(items)
     except Exception:
         return ""
@@ -282,7 +319,7 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
         return None
     query = q if "kerala" in q.lower() or "india" in q.lower() else f"{q}, Kerala, India"
     try:
-        async with httpx.AsyncClient(timeout=5.0, headers={"User-Agent": "AMBAN-AI/1.0"}) as client:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "AMBAN-AI/1.0"}) as client:
             r = await client.get(
                 "https://nominatim.openstreetmap.org/search",
                 params={"q": query, "format": "json", "limit": 1},
@@ -306,7 +343,7 @@ async def fetch_route_info(orig: str, dest: str) -> str:
     lat2, lon2, name2 = g2
     maps_url = f"https://www.google.com/maps/dir/?api=1&origin={quote(name1)}&destination={quote(name2)}&travelmode=driving"
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
+        async with httpx.AsyncClient(timeout=5.0) as client:
             r = await client.get(
                 f"https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}",
                 params={"overview": "false"},
@@ -362,7 +399,7 @@ def wants_web_search(text: str) -> bool:
 
 async def fetch_weather_tvm() -> str:
     try:
-        async with httpx.AsyncClient(timeout=3.5) as client:
+        async with httpx.AsyncClient(timeout=3.0) as client:
             r = await client.get(
                 "https://api.open-meteo.com/v1/forecast",
                 params={
@@ -384,7 +421,7 @@ async def fetch_ddg_search(query: str) -> str:
     if not q:
         return ""
     try:
-        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+        async with httpx.AsyncClient(timeout=3.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
             r = await client.get(
                 "https://api.duckduckgo.com/",
                 params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
@@ -408,9 +445,9 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
     forced = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/")
     discovered: list[str] = []
 
-    if force_refresh or not CACHED_GEMINI_MODELS or (now - CACHED_GEMINI_TS) > 900:
+    if force_refresh or not CACHED_GEMINI_MODELS or (now - CACHED_GEMINI_TS) > 1800:
         try:
-            async with httpx.AsyncClient(timeout=7.0) as client:
+            async with httpx.AsyncClient(timeout=5.0) as client:
                 r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
                 r.raise_for_status()
                 models = r.json().get("models", [])
@@ -423,10 +460,10 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
             discovered = []
 
         defaults = [
-            "gemini-2.5-flash",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
             "gemini-flash-latest",
+            "gemini-2.0-flash-lite",
+            "gemini-2.0-flash",
+            "gemini-2.5-flash",
             "gemini-1.5-flash",
         ]
         ordered: list[str] = []
@@ -443,7 +480,7 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
                 ordered.append(d)
         if not ordered:
             ordered = [forced] if forced else defaults
-        CACHED_GEMINI_MODELS = ordered[:6]
+        CACHED_GEMINI_MODELS = ordered[:5]
         CACHED_GEMINI_TS = now
     return CACHED_GEMINI_MODELS
 
@@ -456,7 +493,7 @@ async def pick_groq_model(key: str) -> str:
         return forced
     if CACHED_GROQ_MODEL:
         return CACHED_GROQ_MODEL
-    async with httpx.AsyncClient(timeout=6.0) as client:
+    async with httpx.AsyncClient(timeout=5.0) as client:
         r = await client.get(
             "https://api.groq.com/openai/v1/models",
             headers={"Authorization": f"Bearer {key}"},
@@ -495,7 +532,7 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
         "generationConfig": {"temperature": 0.35},
     }
     last_err = ""
-    async with httpx.AsyncClient(timeout=httpx.Timeout(16.0, connect=4.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(13.0, connect=3.5)) as client:
         for idx, model in enumerate(candidates):
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
             try:
@@ -510,7 +547,6 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
                 if has_repetition_loop(reply):
                     last_err = f"{model}: repetition loop"
                     continue
-                # Promote working model to front of cache
                 if model in CACHED_GEMINI_MODELS:
                     CACHED_GEMINI_MODELS.remove(model)
                     CACHED_GEMINI_MODELS.insert(0, model)
@@ -529,7 +565,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[s
     if not key:
         raise RuntimeError("Missing GROQ_API_KEY")
     model = await pick_groq_model(key)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=4.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.5)) as client:
         for attempt in range(2):
             r = await client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -564,8 +600,7 @@ async def generate(prompt: str, system: str, image_data: str | None = None):
         ("groq", lambda p, s: ask_groq(p, s, bool(image_data))),
     ):
         try:
-            reply, provider_tag = await fn(prompt, system)
-            return reply, provider_tag
+            return await fn(prompt, system)
         except httpx.HTTPStatusError as e:
             errors.append(f"{name}: HTTP {e.response.status_code} - {e.response.text[:140]}")
         except Exception as e:
@@ -576,17 +611,16 @@ async def generate(prompt: str, system: str, image_data: str | None = None):
 async def generate_hf_image(prompt: str) -> tuple[str, str]:
     if not HF_TOKEN:
         raise RuntimeError("Missing HF_TOKEN")
-    clean = " ".join((prompt or "").split())[:500]
     headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
     urls = [
         f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}",
         f"https://api-inference.huggingface.co/models/{HF_IMAGE_MODEL}",
     ]
     last_err = None
-    async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=8.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=6.0)) as client:
         for url in urls:
             try:
-                r = await client.post(url, headers=headers, json={"inputs": clean})
+                r = await client.post(url, headers=headers, json={"inputs": prompt})
                 r.raise_for_status()
                 ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
                 if not ctype.startswith("image/"):
@@ -599,20 +633,29 @@ async def generate_hf_image(prompt: str) -> tuple[str, str]:
 
 
 async def generate_free_image(prompt: str) -> tuple[str, str]:
+    refined = enhance_image_prompt(prompt)
+    cache_key = hashlib.sha256(refined.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    cached = IMAGE_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < IMAGE_CACHE_TTL_SEC:
+        return cached[1], f"{cached[2]}-cached"
+
     errors = []
     if HF_TOKEN:
         try:
-            return await generate_hf_image(prompt)
+            data_url, prov = await generate_hf_image(refined)
+            IMAGE_CACHE[cache_key] = (now, data_url, prov)
+            return data_url, prov
         except Exception as e:
             errors.append(f"hf: {type(e).__name__}: {e}")
-    clean = " ".join((prompt or "").split())[:300]
-    encoded = quote(clean)
+
+    encoded = quote(refined[:320])
     endpoints = [
         f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=768&height=768&nologo=true",
         f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=768&height=768&nologo=true",
     ]
     headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=6.0), follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0), follow_redirects=True) as client:
         for url in endpoints:
             try:
                 r = await client.get(url, headers=headers)
@@ -621,7 +664,9 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
                 if not ctype.startswith("image/"):
                     raise RuntimeError(f"Non-image response: {ctype}")
                 b64 = base64.b64encode(r.content).decode("ascii")
-                return f"data:{ctype};base64,{b64}", "pollinations"
+                data_url = f"data:{ctype};base64,{b64}"
+                IMAGE_CACHE[cache_key] = (now, data_url, "pollinations")
+                return data_url, "pollinations"
             except Exception as e:
                 errors.append(f"pollinations: {type(e).__name__}: {e}")
     raise RuntimeError(" | ".join(errors))
@@ -674,29 +719,35 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
     clean_summary = sanitize_summary(_row_val(row, "summary", ""))
     mem_text = get_memories()
 
-    live_ctx = []
+    coros = []
+    tags = []
     pin_match = PIN_RE.search(user_message or "")
     if pin_match:
-        live_ctx.append(await fetch_pincode_info(pin_match.group(1)))
+        tags.append("pin")
+        coros.append(fetch_pincode_info(pin_match.group(1)))
     elif "pin" in (user_message or "").lower() or "pincode" in (user_message or "").lower():
         words = [w.strip("?.,") for w in (user_message or "").split() if w.isalpha() and w.lower() not in ("pin", "pincode", "code", "etra", "evide", "enthu", "of", "the")]
         if words:
-            po_info = await fetch_postoffice_by_name(words[0])
-            if po_info:
-                live_ctx.append(po_info)
+            tags.append("po")
+            coros.append(fetch_postoffice_by_name(words[0]))
 
     route_pair = parse_route_query(user_message)
     if route_pair:
-        route_txt = await fetch_route_info(*route_pair)
-        if route_txt:
-            live_ctx.append(route_txt)
+        tags.append("route")
+        coros.append(fetch_route_info(*route_pair))
 
     if wants_web_search(user_message):
-        w, s = await asyncio.gather(fetch_weather_tvm(), fetch_ddg_search(user_message))
-        if w:
-            live_ctx.append(w)
-        if s:
-            live_ctx.append(f"Web search:\n{s}")
+        tags.append("weather")
+        coros.append(fetch_weather_tvm())
+        tags.append("ddg")
+        coros.append(fetch_ddg_search(user_message))
+
+    live_ctx = []
+    if coros:
+        results = await asyncio.gather(*coros, return_exceptions=True)
+        for tag, res in zip(tags, results):
+            if isinstance(res, str) and res:
+                live_ctx.append(f"Web search:\n{res}" if tag == "ddg" else res)
 
     prompt = (
         (f"Memories:\n{mem_text}\n" if mem_text else "")
@@ -851,13 +902,14 @@ def ui():
         <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
         <button type="button" class="icon-btn" onclick="document.getElementById('fileInp').click()">📎</button>
         <button type="button" class="icon-btn" onclick="quickGenImage()">🎨</button>
+        <button id="micBtn" type="button" class="icon-btn" onclick="toggleMic()" title="Voice input">🎤</button>
         <input id="inp" type="text" placeholder="Chodikku, photo, /img, PIN, distance, alarm..." />
         <button id="sendBtn" class="primary" type="submit">Send</button>
       </form>
     </main>
   </div>
   <script>
-    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false, speakTimer = null, lastAttempt = null;
+    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false, speakTimer = null, lastAttempt = null, recog = null, isListening = false;
     const triggeredTasks = new Set();
     const REFRESH_MS = 48 * 60 * 60 * 1000;
     const nowTs = Date.now();
@@ -871,6 +923,29 @@ def ui():
     }}
     if ('Notification' in window && Notification.permission === 'default') {{
       Notification.requestPermission().catch(() => {{}});
+    }}
+
+    function toggleMic() {{
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const btn = document.getElementById('micBtn');
+      if (!SR) {{
+        alert('ഈ ബ്രൗസറിൽ mic speech-to-text സപ്പോർട്ട് ഇല്ല. Chrome/Edge ഉപയോഗിക്കുക.');
+        return;
+      }}
+      if (isListening && recog) {{ recog.stop(); return; }}
+      recog = new SR();
+      recog.lang = 'ml-IN';
+      recog.interimResults = true;
+      recog.maxAlternatives = 1;
+      recog.onstart = () => {{ isListening = true; if (btn) btn.textContent = '⏹️'; }};
+      recog.onresult = (ev) => {{
+        let transcript = '';
+        for (let i = 0; i < ev.results.length; i++) transcript += ev.results[i][0].transcript;
+        document.getElementById('inp').value = transcript.trim();
+      }};
+      recog.onerror = () => {{ isListening = false; if (btn) btn.textContent = '🎤'; }};
+      recog.onend = () => {{ isListening = false; if (btn) btn.textContent = '🎤'; }};
+      recog.start();
     }}
 
     function playAlarmBeep() {{
@@ -1305,7 +1380,6 @@ async def edit_msg(conv_id: str, msg_id: str, req: EditMsgIn):
 @app.post("/api/chat")
 async def chat(req: ChatIn):
     global CACHED_GROQ_MODEL
-    cleanup_old_chats()
     now = datetime.now(timezone.utc).isoformat()
     save_memory_if_explicit(req.message)
 
