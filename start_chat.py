@@ -4,13 +4,21 @@ import os
 import re
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 import httpx
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except Exception:
+    psycopg = None
+    dict_row = None
 
 BASE_DIR = Path(__file__).parent
 ENV_PATH = BASE_DIR / ".env"
@@ -21,7 +29,10 @@ if ENV_PATH.exists():
             k, v = line.split("=", 1)
             os.environ.setdefault(k.strip(), v.strip())
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_PG = bool(DATABASE_URL and psycopg is not None)
 DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "bridgechat.db")))
+RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "2"))
 APP_NAME = "AMBAN.AI"
 app = FastAPI()
 
@@ -31,30 +42,84 @@ ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 REPEAT_LOOP_RE = re.compile(r"(.{2,6})\1{6,}")
 
 
-def db():
+class DBConn:
+    def __init__(self, conn, is_pg: bool):
+        self.conn = conn
+        self.is_pg = is_pg
+
+    def _sql(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self.is_pg else sql
+
+    def execute(self, sql: str, params=()):
+        cur = self.conn.cursor()
+        cur.execute(self._sql(sql), params)
+        return cur
+
+    def commit(self):
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+
+def db() -> DBConn:
+    if USE_PG:
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        return DBConn(conn, True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    return conn
+    return DBConn(conn, False)
 
 
-conn = db()
-conn.execute(
-    "CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)"
-)
-conn.execute(
-    "CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)"
-)
-cols = [r["name"] for r in conn.execute("PRAGMA table_info(msgs)").fetchall()]
-if "image_data" not in cols:
-    conn.execute("ALTER TABLE msgs ADD COLUMN image_data TEXT")
-conn.commit()
-conn.close()
+def _row_val(row, key: str, default=""):
+    if not row:
+        return default
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except Exception:
+        return default
+
+
+def init_db():
+    conn = db()
+    if conn.is_pg:
+        conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
+    else:
+        conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
+        cols = [_row_val(r, "name") for r in conn.execute("PRAGMA table_info(msgs)").fetchall()]
+        if "image_data" not in cols:
+            conn.execute("ALTER TABLE msgs ADD COLUMN image_data TEXT")
+    conn.commit()
+    conn.close()
+
+
+def cleanup_old_chats():
+    cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).isoformat()
+    conn = db()
+    conn.execute("DELETE FROM msgs WHERE conv_id IN (SELECT id FROM convs WHERE created_at < ?)", (cutoff_iso,))
+    conn.execute("DELETE FROM convs WHERE created_at < ?", (cutoff_iso,))
+    conn.commit()
+    conn.close()
+
+
+init_db()
+cleanup_old_chats()
 
 
 class ChatIn(BaseModel):
     conv_id: str | None = None
     message: str = ""
     image_data: str | None = None
+
+
+class ImgIn(BaseModel):
+    prompt: str
 
 
 def parse_data_url(data_url: str | None):
@@ -91,6 +156,68 @@ def sanitize_summary(summary: str | None) -> str:
     return s
 
 
+def wants_image_gen(text: str) -> str | None:
+    t = (text or "").strip()
+    low = t.lower()
+    if low.startswith("/img "):
+        return t[5:].strip()
+    for prefix in ("generate image ", "draw ", "create image ", "photo undakku ", "chithram undakku "):
+        if low.startswith(prefix):
+            return t[len(prefix):].strip()
+    return None
+
+
+def wants_web_search(text: str) -> bool:
+    low = (text or "").lower()
+    keys = (
+        "search", "latest", "news", "price", "score", "weather", "today",
+        "current", "who is", "what happened", "exam date", "notification", "syllabus",
+    )
+    return any(k in low for k in keys)
+
+
+async def fetch_weather_tvm() -> str:
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            r = await client.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": 8.5241,
+                    "longitude": 76.9366,
+                    "current": "temperature_2m,weather_code,wind_speed_10m",
+                    "timezone": "Asia/Kolkata",
+                },
+            )
+            r.raise_for_status()
+            cur = r.json().get("current", {})
+            return f"TVM Weather: {cur.get('temperature_2m')}C, wind {cur.get('wind_speed_10m')} km/h"
+    except Exception:
+        return ""
+
+
+async def fetch_ddg_search(query: str) -> str:
+    q = (query or "").strip()
+    if not q:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            r = await client.get(
+                "https://api.duckduckgo.com/",
+                params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
+            )
+            r.raise_for_status()
+            d = r.json()
+            parts = []
+            if d.get("AbstractText"):
+                parts.append(d["AbstractText"])
+            for item in (d.get("RelatedTopics") or [])[:4]:
+                if isinstance(item, dict) and item.get("Text"):
+                    parts.append(item["Text"])
+            return "\n".join(parts)[:1200]
+    except Exception:
+        return ""
+
+
 async def pick_gemini_model(key: str) -> str:
     global CACHED_GEMINI_MODEL
     forced = os.getenv("GEMINI_MODEL", "").strip()
@@ -100,9 +227,7 @@ async def pick_gemini_model(key: str) -> str:
     if CACHED_GEMINI_MODEL:
         return CACHED_GEMINI_MODEL
     async with httpx.AsyncClient(timeout=12) as client:
-        r = await client.get(
-            f"https://generativelanguage.googleapis.com/v1beta/models?key={key}"
-        )
+        r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
         r.raise_for_status()
         models = r.json().get("models", [])
         for pref in ("gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash"):
@@ -142,7 +267,6 @@ async def pick_groq_model(key: str) -> str:
         data = r.json().get("data", [])
         ids = [m.get("id", "") for m in data]
         skip = ("orpheus", "whisper", "playai", "guard", "tts", "safeguard", "audio", "arabic")
-
         for pref in (
             "llama-3.3-70b-versatile",
             "llama-3.1-8b-instant",
@@ -153,7 +277,6 @@ async def pick_groq_model(key: str) -> str:
             if pref in ids:
                 CACHED_GROQ_MODEL = pref
                 return pref
-
         for mid in ids:
             low = mid.lower()
             if mid and not any(s in low for s in skip):
@@ -167,7 +290,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
     if has_image:
         raise RuntimeError("Groq text fallback skipped for image input")
     key = os.getenv("GROQ_API_KEY", "").strip()
-    if not key or "ഇവിടെ" in key:
+    if not key:
         raise RuntimeError("Missing GROQ_API_KEY")
     model = await pick_groq_model(key)
     async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=8.0)) as client:
@@ -177,7 +300,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
                 headers={"Authorization": f"Bearer {key}"},
                 json={
                     "model": model,
-                    "temperature": 0.4,
+                    "temperature": 0.3,
                     "messages": [
                         {"role": "system", "content": system},
                         {"role": "user", "content": prompt},
@@ -201,7 +324,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
 async def ask_gemini(prompt: str, system: str, image_data: str | None = None) -> str:
     global CACHED_GEMINI_MODEL
     key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key or "ഇവിടെ" in key:
+    if not key:
         raise RuntimeError("Missing GEMINI_API_KEY")
     model = await pick_gemini_model(key)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
@@ -218,7 +341,7 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=6.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(24.0, connect=6.0)) as client:
         for attempt in range(2):
             try:
                 r = await client.post(url, json=payload)
@@ -262,31 +385,52 @@ async def generate(prompt: str, system: str, image_data: str | None = None):
     raise RuntimeError(" | ".join(errors))
 
 
-async def update_rolling_summary(conv_id: str, current_summary: str, recent_rows):
-    clean_msgs = [
-        f"{r['role']}: {r['content'][:200]}"
-        for r in reversed(recent_rows)
-        if not looks_arabic_heavy(r["content"] or "") and not looks_repeat_loop(r["content"] or "")
-    ]
-    if not clean_msgs:
-        return
-    sample = "\n".join(clean_msgs)
-    prompt = (
-        f"Existing summary:\n{sanitize_summary(current_summary) or 'None'}\n\n"
-        f"Recent messages:\n{sample}\n\n"
-        "Write a short summary in English or Manglish (max 3 bullet lines)."
-    )
-    try:
-        new_summary, _ = await generate(prompt, "Summarize concisely.")
-        new_summary = sanitize_summary(new_summary)
-        if not new_summary:
-            return
+async def generate_free_image(prompt: str) -> str:
+    clean = " ".join((prompt or "").split())[:300]
+    url = f"https://image.pollinations.ai/prompt/{quote(clean)}?width=768&height=768&nologo=true"
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True) as client:
+        r = await client.get(url)
+        r.raise_for_status()
+        ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
+        b64 = base64.b64encode(r.content).decode("ascii")
+        return f"data:{ctype};base64,{b64}"
+
+
+def save_memory_if_explicit(message: str):
+    m = (message or "").strip()
+    low = m.lower()
+    if any(k in low for k in ("remember ", "ormikkuka ", "ente exam ", "my exam ", "i am preparing ")):
         conn = db()
-        conn.execute("UPDATE convs SET summary = ? WHERE id = ?", (new_summary, conv_id))
+        conn.execute(
+            "INSERT INTO memories (id, fact, updated_at) VALUES (?, ?, ?)",
+            (str(uuid.uuid4()), m[:240], datetime.now(timezone.utc).isoformat()),
+        )
         conn.commit()
         conn.close()
-    except Exception:
-        pass
+
+
+def get_memories() -> str:
+    conn = db()
+    rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 8").fetchall()
+    conn.close()
+    return "\n".join(f"- {_row_val(r, 'fact')}" for r in rows)
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True, "storage": "postgres" if USE_PG else "sqlite", "retention_days": RETENTION_DAYS}
+
+
+@app.post("/api/generate-image")
+async def api_generate_image(req: ImgIn):
+    p = (req.prompt or "").strip()
+    if not p:
+        raise HTTPException(400, "Prompt required")
+    try:
+        data_url = await generate_free_image(p)
+        return {"image_data": data_url, "provider": "pollinations-free"}
+    except Exception as e:
+        raise HTTPException(502, f"Image gen failed: {e}")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -299,7 +443,7 @@ def ui():
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{APP_NAME}</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js" onerror="this.src='https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js'"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <style>
     * {{ box-sizing: border-box; }}
@@ -312,51 +456,29 @@ def ui():
     #list {{ flex: 1; overflow-y: auto; }}
     main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100dvh; }}
     .topbar {{ display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #262626; background: #161616; }}
-    .menu-btn {{ background: #222; color: #fff; border: 1px solid #444; border-radius: 8px; padding: 7px 10px; cursor: pointer; font-size: 14px; flex-shrink: 0; }}
-    .brand-title {{ font-weight: 700; font-size: 16px; }}
-    #msgs {{ flex: 1; padding: 14px; overflow-y: auto; -webkit-overflow-scrolling: touch; }}
-    .msg {{ margin: 10px 0; padding: 11px 13px; border-radius: 12px; max-width: 82%; line-height: 1.5; overflow-wrap: anywhere; }}
+    .menu-btn {{ background: #222; color: #fff; border: 1px solid #444; border-radius: 8px; padding: 7px 10px; cursor: pointer; font-size: 14px; }}
+    #msgs {{ flex: 1; padding: 14px; overflow-y: auto; }}
+    .msg {{ margin: 10px 0; padding: 11px 13px; border-radius: 12px; max-width: 84%; line-height: 1.55; overflow-wrap: anywhere; }}
     .user {{ background: #2563eb; margin-left: auto; white-space: pre-wrap; }}
     .ai {{ background: #222; border: 1px solid #333; }}
-    .ai p {{ margin: 0 0 8px 0; }}
-    .ai p:last-child {{ margin-bottom: 0; }}
-    .msg img {{ max-width: 100%; max-height: 240px; border-radius: 8px; display: block; margin-bottom: 8px; }}
-    .ai-footer {{ margin-top: 8px; display: flex; align-items: center; gap: 10px; font-size: 11px; color: #9ca3af; flex-wrap: wrap; }}
+    .msg img {{ max-width: 100%; max-height: 320px; border-radius: 8px; display: block; margin: 8px 0; }}
+    .ai-footer {{ margin-top: 8px; display: flex; align-items: center; gap: 10px; font-size: 11px; color: #9ca3af; }}
     .speak-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; }}
-    .speak-btn:hover {{ background: #10b981; color: #000; }}
     .conv-row {{ display: flex; align-items: center; gap: 6px; margin-top: 6px; background: #242424; border-radius: 8px; padding: 7px 8px; }}
     .conv-title {{ flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }}
-    .del-btn {{ background: transparent; color: #f87171; border: 1px solid #522; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; flex-shrink: 0; }}
-    .del-btn:hover {{ background: #7f1d1d; color: #fff; }}
-    .code-wrap {{ position: relative; margin: 10px 0; border-radius: 8px; overflow: hidden; border: 1px solid #374151; background: #0d1117; }}
-    .copy-btn {{ position: absolute; top: 8px; right: 8px; background: #374151; color: #fff; border: none; border-radius: 6px; padding: 4px 9px; font-size: 12px; cursor: pointer; z-index: 2; }}
-    .copy-btn:hover {{ background: #10b981; color: #000; }}
-    pre {{ margin: 0; padding: 34px 12px 12px 12px; overflow-x: auto; }}
-    .loader {{ display: inline-flex; gap: 5px; align-items: center; padding: 4px 2px; }}
-    .loader span {{ width: 8px; height: 8px; border-radius: 50%; background: #10b981; animation: bounce 1.1s infinite ease-in-out; }}
-    .loader span:nth-child(2) {{ animation-delay: 0.15s; }}
-    .loader span:nth-child(3) {{ animation-delay: 0.3s; }}
-    @keyframes bounce {{ 0%, 80%, 100% {{ transform: translateY(0); opacity: 0.4; }} 40% {{ transform: translateY(-6px); opacity: 1; }} }}
+    .del-btn {{ background: transparent; color: #f87171; border: 1px solid #522; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; }}
     #previewBar {{ display: none; align-items: center; gap: 10px; padding: 8px 12px; background: #191919; border-top: 1px solid #333; }}
     #previewBar img {{ height: 50px; border-radius: 6px; }}
-    form {{ display: flex; gap: 6px; padding: 10px; padding-bottom: calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid #333; background: #161616; align-items: center; }}
+    form {{ display: flex; gap: 6px; padding: 10px; border-top: 1px solid #333; background: #161616; align-items: center; }}
     input[type="text"] {{ flex: 1; padding: 11px 12px; border-radius: 8px; border: 1px solid #444; background: #1b1b1b; color: #fff; min-width: 0; font-size: 15px; }}
-    .icon-btn {{ padding: 10px; border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; cursor: pointer; font-size: 14px; flex-shrink: 0; }}
-    .icon-btn.active {{ background: #dc2626; border-color: #ef4444; }}
-    button.primary {{ padding: 10px 13px; border-radius: 8px; border: none; background: #10b981; color: #000; font-weight: 700; cursor: pointer; flex-shrink: 0; }}
-    button:disabled {{ opacity: 0.5; cursor: not-allowed; }}
+    .icon-btn {{ padding: 10px; border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; cursor: pointer; font-size: 14px; }}
+    button.primary {{ padding: 10px 13px; border-radius: 8px; border: none; background: #10b981; color: #000; font-weight: 700; cursor: pointer; }}
     #backdrop {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 20; }}
-    #camModal {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88); z-index: 60; align-items: center; justify-content: center; flex-direction: column; gap: 12px; padding: 16px; }}
-    #camModal video {{ max-width: 94vw; max-height: 65vh; border-radius: 10px; background: #000; }}
-
     @media (max-width: 768px) {{
       aside {{ position: fixed; top: 0; left: 0; bottom: 0; width: 78vw; max-width: 300px; transform: translateX(-100%); transition: transform 0.2s ease; }}
       aside.open {{ transform: translateX(0); }}
       #backdrop.open {{ display: block; }}
       .close-side {{ display: inline-block; }}
-      .msg {{ max-width: 92%; padding: 10px 12px; font-size: 14px; }}
-      .icon-btn {{ padding: 9px; font-size: 13px; }}
-      button.primary {{ padding: 9px 11px; font-size: 13px; }}
     }}
   </style>
 </head>
@@ -365,75 +487,50 @@ def ui():
     <div id="backdrop" onclick="closeSidebar()"></div>
     <aside id="sidebar">
       <div class="side-top">
-        <div style="font-weight:700;font-size:17px;">Chats</div>
+        <div style="font-weight:700;">Chats (2d)</div>
         <button class="close-side" type="button" onclick="closeSidebar()">✕</button>
       </div>
       <button id="newChatBtn" class="primary" type="button" onclick="newChat()">+ New Chat</button>
       <div id="list"></div>
     </aside>
-
     <main>
       <div class="topbar">
         <button class="menu-btn" type="button" onclick="openSidebar()">☰</button>
-        <div class="brand-title">{APP_NAME}</div>
+        <div style="font-weight:700;">{APP_NAME}</div>
       </div>
-
       <div id="msgs"></div>
-
       <div id="previewBar">
         <img id="previewImg" alt="preview" />
         <span style="font-size:12px;color:#9ca3af;">Image attached</span>
         <button type="button" class="del-btn" onclick="clearImage()">Remove</button>
       </div>
-
       <form onsubmit="sendMsg(event)">
         <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
-        <button type="button" class="icon-btn" title="Upload Media" onclick="document.getElementById('fileInp').click()">📎</button>
-        <button type="button" class="icon-btn" title="Camera" onclick="openCamera()">📷</button>
-        <button id="micBtn" type="button" class="icon-btn" title="Voice Input" onclick="toggleMic()">🎤</button>
-        <input id="inp" type="text" placeholder="Enthenkilum chodikku..." />
+        <button type="button" class="icon-btn" onclick="document.getElementById('fileInp').click()">📎</button>
+        <button type="button" class="icon-btn" onclick="quickGenImage()">🎨</button>
+        <input id="inp" type="text" placeholder="Chodikku, exam prep, photo search, /img ..." />
         <button id="sendBtn" class="primary" type="submit">Send</button>
       </form>
     </main>
   </div>
-
-  <div id="camModal">
-    <video id="camVideo" autoplay playsinline></video>
-    <div style="display:flex;gap:10px;">
-      <button class="primary" type="button" onclick="capturePhoto()">Capture</button>
-      <button class="del-btn" type="button" onclick="closeCamera()">Close</button>
-    </div>
-  </div>
-
   <script>
-    let currentConv = null;
-    let pendingImage = null;
-    let camStream = null;
-    let recognition = null;
-    let listening = false;
-    let hasMsgsInCurrent = false;
-
-    function openSidebar() {{
-      document.getElementById('sidebar').classList.add('open');
-      document.getElementById('backdrop').classList.add('open');
-      updateNewChatVisibility();
+    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false;
+    const REFRESH_MS = 48 * 60 * 60 * 1000;
+    const nowTs = Date.now();
+    const lastVisit = Number(localStorage.getItem('amban_last_visit') || 0);
+    if (lastVisit && (nowTs - lastVisit) >= REFRESH_MS) {{
+      currentConv = null;
     }}
+    localStorage.setItem('amban_last_visit', String(nowTs));
 
-    function closeSidebar() {{
-      document.getElementById('sidebar').classList.remove('open');
-      document.getElementById('backdrop').classList.remove('open');
-    }}
-
+    function openSidebar() {{ document.getElementById('sidebar').classList.add('open'); document.getElementById('backdrop').classList.add('open'); updateNewChatVisibility(); }}
+    function closeSidebar() {{ document.getElementById('sidebar').classList.remove('open'); document.getElementById('backdrop').classList.remove('open'); }}
     function updateNewChatVisibility() {{
       const btn = document.getElementById('newChatBtn');
       const hasSaved = document.querySelectorAll('#list .conv-row').length > 0;
       btn.style.display = (currentConv || hasMsgsInCurrent || hasSaved) ? 'block' : 'none';
     }}
-
-    function escapeHtml(s) {{
-      return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
-    }}
-
+    function escapeHtml(s) {{ return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
     function speakText(text) {{
       if (!('speechSynthesis' in window)) return;
       window.speechSynthesis.cancel();
@@ -441,37 +538,13 @@ def ui():
       u.lang = /[\\u0D00-\\u0D7F]/.test(text) ? 'ml-IN' : 'en-US';
       window.speechSynthesis.speak(u);
     }}
-
-    function renderAiHtml(content, provider) {{
+    function renderAiHtml(content, provider, imgSrc) {{
       const raw = String(content || '');
       const html = (typeof marked !== 'undefined') ? marked.parse(raw) : `<pre>${{escapeHtml(raw)}}</pre>`;
+      const imgHtml = imgSrc ? `<img src="${{imgSrc}}" alt="generated" />` : '';
       const prov = provider ? `<span>[${{escapeHtml(provider)}}]</span>` : '';
-      const safeAttr = encodeURIComponent(raw);
-      return `${{html}}<div class="ai-footer">${{prov}}<button class="speak-btn" type="button" onclick="speakText(decodeURIComponent('${{safeAttr}}'))">🔊 Speak</button></div>`;
+      return `${{html}}${{imgHtml}}<div class="ai-footer">${{prov}}<button class="speak-btn" type="button" onclick="speakText(${{JSON.stringify(raw)}})">🔊 Speak</button></div>`;
     }}
-
-    function enhanceCodeBlocks(container) {{
-      container.querySelectorAll('pre code').forEach(block => {{
-        try {{ if (typeof hljs !== 'undefined') hljs.highlightElement(block); }} catch (_) {{}}
-        const pre = block.parentElement;
-        if (!pre || (pre.parentElement && pre.parentElement.classList.contains('code-wrap'))) return;
-        const wrap = document.createElement('div');
-        wrap.className = 'code-wrap';
-        const btn = document.createElement('button');
-        btn.className = 'copy-btn';
-        btn.type = 'button';
-        btn.textContent = 'Copy';
-        btn.onclick = async () => {{
-          try {{ await navigator.clipboard.writeText(block.innerText); btn.textContent = 'Copied!'; }}
-          catch (_) {{ btn.textContent = 'Failed'; }}
-          setTimeout(() => btn.textContent = 'Copy', 1400);
-        }};
-        pre.parentNode.insertBefore(wrap, pre);
-        wrap.appendChild(btn);
-        wrap.appendChild(pre);
-      }});
-    }}
-
     function compressDataUrl(dataUrl, maxW = 768, quality = 0.65) {{
       return new Promise(resolve => {{
         const img = new Image();
@@ -487,191 +560,73 @@ def ui():
         img.src = dataUrl;
       }});
     }}
-
-    function setImage(dataUrl) {{
-      pendingImage = dataUrl;
-      const bar = document.getElementById('previewBar');
-      const img = document.getElementById('previewImg');
-      if (dataUrl) {{ img.src = dataUrl; bar.style.display = 'flex'; }}
-      else {{ img.src = ''; bar.style.display = 'none'; }}
-    }}
+    function setImage(d) {{ pendingImage = d; const b = document.getElementById('previewBar'), i = document.getElementById('previewImg'); if (d) {{ i.src = d; b.style.display = 'flex'; }} else {{ i.src = ''; b.style.display = 'none'; }} }}
     function clearImage() {{ setImage(null); document.getElementById('fileInp').value = ''; }}
-
-    function onFilePick(e) {{
-      const f = e.target.files && e.target.files[0];
-      if (!f) return;
-      const r = new FileReader();
-      r.onload = async () => setImage(await compressDataUrl(r.result, 768, 0.65));
-      r.readAsDataURL(f);
+    function onFilePick(e) {{ const f = e.target.files && e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = async () => setImage(await compressDataUrl(r.result)); r.readAsDataURL(f); }}
+    async function quickGenImage() {{
+      const inp = document.getElementById('inp');
+      const val = (inp.value || '').trim() || window.prompt('Ethu photo aanu undakkendathu?');
+      if (!val) return;
+      inp.value = '/img ' + val;
+      sendMsg(new Event('submit'));
     }}
-
-    async function openCamera() {{
-      try {{
-        camStream = await navigator.mediaDevices.getUserMedia({{ video: {{ facingMode: 'environment' }} }});
-        document.getElementById('camVideo').srcObject = camStream;
-        document.getElementById('camModal').style.display = 'flex';
-      }} catch (err) {{
-        alert('Camera error (HTTPS or localhost needed): ' + err.message);
-      }}
-    }}
-
-    async function capturePhoto() {{
-      const video = document.getElementById('camVideo');
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
-      canvas.getContext('2d').drawImage(video, 0, 0);
-      setImage(await compressDataUrl(canvas.toDataURL('image/jpeg', 0.75), 768, 0.65));
-      closeCamera();
-    }}
-
-    function closeCamera() {{
-      if (camStream) {{ camStream.getTracks().forEach(t => t.stop()); camStream = null; }}
-      document.getElementById('camModal').style.display = 'none';
-    }}
-
-    function toggleMic() {{
-      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-      const btn = document.getElementById('micBtn');
-      if (!SR) {{ alert('Speech recognition not supported in this browser.'); return; }}
-      if (listening && recognition) {{ recognition.stop(); return; }}
-      recognition = new SR();
-      recognition.lang = 'ml-IN';
-      recognition.interimResults = false;
-      recognition.onstart = () => {{ listening = true; btn.classList.add('active'); }};
-      recognition.onresult = (ev) => {{
-        const txt = ev.results[0][0].transcript;
-        const inp = document.getElementById('inp');
-        inp.value = (inp.value ? inp.value + ' ' : '') + txt;
-      }};
-      recognition.onend = () => {{ listening = false; btn.classList.remove('active'); }};
-      recognition.start();
-    }}
-
     async function loadConvs() {{
-      const res = await fetch('/api/convs');
-      const data = await res.json();
-      const el = document.getElementById('list');
-      el.innerHTML = '';
+      const res = await fetch('/api/convs'); const data = await res.json();
+      const el = document.getElementById('list'); el.innerHTML = '';
       data.forEach(c => {{
-        const row = document.createElement('div');
-        row.className = 'conv-row';
-        const title = document.createElement('div');
-        title.className = 'conv-title';
-        title.textContent = c.title || 'Untitled';
+        const row = document.createElement('div'); row.className = 'conv-row';
+        const title = document.createElement('div'); title.className = 'conv-title'; title.textContent = c.title || 'Untitled';
         title.onclick = () => {{ openConv(c.id); closeSidebar(); }};
-        const del = document.createElement('button');
-        del.className = 'del-btn';
-        del.type = 'button';
-        del.textContent = 'Delete';
-        del.onclick = (e) => {{ e.stopPropagation(); deleteConv(c.id); }};
+        const del = document.createElement('button'); del.className = 'del-btn'; del.textContent = 'Delete';
+        del.onclick = async (e) => {{ e.stopPropagation(); await fetch(`/api/convs/${{c.id}}`, {{ method: 'DELETE' }}); if (currentConv === c.id) currentConv = null; loadConvs(); }};
         row.appendChild(title); row.appendChild(del); el.appendChild(row);
       }});
       updateNewChatVisibility();
     }}
-
-    async function deleteConv(id) {{
-      await fetch(`/api/convs/${{id}}`, {{ method: 'DELETE' }});
-      if (currentConv === id) {{
-        currentConv = null;
-        hasMsgsInCurrent = false;
-        document.getElementById('msgs').innerHTML = '';
-      }}
-      loadConvs();
-    }}
-
     async function openConv(id) {{
       currentConv = id;
-      const res = await fetch(`/api/convs/${{id}}/msgs`);
-      const msgs = await res.json();
+      const res = await fetch(`/api/convs/${{id}}/msgs`); const msgs = await res.json();
       hasMsgsInCurrent = msgs.length > 0;
-      const box = document.getElementById('msgs');
-      box.innerHTML = '';
+      const box = document.getElementById('msgs'); box.innerHTML = '';
       msgs.forEach(m => {{
         const d = document.createElement('div');
-        if (m.role === 'user') {{
-          d.className = 'msg user';
-          if (m.image_data) {{ const im = document.createElement('img'); im.src = m.image_data; d.appendChild(im); }}
-          const t = document.createElement('div'); t.textContent = m.content || ''; d.appendChild(t);
-        }} else {{
-          d.className = 'msg ai';
-          d.innerHTML = renderAiHtml(m.content, m.provider);
-          enhanceCodeBlocks(d);
-        }}
+        if (m.role === 'user') {{ d.className = 'msg user'; if (m.image_data) {{ const im = document.createElement('img'); im.src = m.image_data; d.appendChild(im); }} const t = document.createElement('div'); t.textContent = m.content || ''; d.appendChild(t); }}
+        else {{ d.className = 'msg ai'; d.innerHTML = renderAiHtml(m.content, m.provider, null); }}
         box.appendChild(d);
       }});
-      box.scrollTop = box.scrollHeight;
-      updateNewChatVisibility();
+      box.scrollTop = box.scrollHeight; updateNewChatVisibility();
     }}
-
-    function newChat() {{
-      currentConv = null;
-      hasMsgsInCurrent = false;
-      document.getElementById('msgs').innerHTML = '';
-      updateNewChatVisibility();
-      closeSidebar();
-    }}
-
-    async function postChatPayload(payload) {{
-      return fetch('/api/chat', {{
-        method: 'POST',
-        headers: {{'Content-Type': 'application/json'}},
-        body: JSON.stringify(payload)
-      }});
-    }}
-
+    function newChat() {{ currentConv = null; hasMsgsInCurrent = false; document.getElementById('msgs').innerHTML = ''; updateNewChatVisibility(); closeSidebar(); }}
+    async function postChatPayload(payload) {{ return fetch('/api/chat', {{ method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(payload) }}); }}
     async function sendMsg(e) {{
       e.preventDefault();
-      const inp = document.getElementById('inp');
-      const sendBtn = document.getElementById('sendBtn');
-      const text = inp.value.trim();
-      const img = pendingImage;
+      const inp = document.getElementById('inp'), sendBtn = document.getElementById('sendBtn');
+      const text = inp.value.trim(), img = pendingImage;
       if (!text && !img) return;
-      inp.value = '';
-      clearImage();
-      inp.disabled = true;
-      sendBtn.disabled = true;
-      hasMsgsInCurrent = true;
-      updateNewChatVisibility();
-
+      inp.value = ''; clearImage(); inp.disabled = true; sendBtn.disabled = true; hasMsgsInCurrent = true; updateNewChatVisibility();
       const box = document.getElementById('msgs');
-      const u = document.createElement('div');
-      u.className = 'msg user';
+      const u = document.createElement('div'); u.className = 'msg user';
       if (img) {{ const im = document.createElement('img'); im.src = img; u.appendChild(im); }}
-      const ut = document.createElement('div'); ut.textContent = text || '[Image]'; u.appendChild(ut);
-      box.appendChild(u);
-
-      const loader = document.createElement('div');
-      loader.className = 'msg ai';
-      loader.innerHTML = '<div class="loader"><span></span><span></span><span></span></div>';
-      box.appendChild(loader);
-      box.scrollTop = box.scrollHeight;
-
+      const ut = document.createElement('div'); ut.textContent = text || '[Image]'; u.appendChild(ut); box.appendChild(u);
+      const loader = document.createElement('div'); loader.className = 'msg ai'; loader.textContent = 'Thinking...'; box.appendChild(loader);
       try {{
-        let res = await postChatPayload({{conv_id: currentConv, message: text, image_data: img}});
-        if (res.status === 404 && currentConv) {{
-          currentConv = null;
-          res = await postChatPayload({{conv_id: null, message: text, image_data: img}});
+        if (!img && text.toLowerCase().startsWith('/img ')) {{
+          const r = await fetch('/api/generate-image', {{ method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{prompt: text.slice(5).trim()}}) }});
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.detail || 'Image gen failed');
+          loader.innerHTML = renderAiHtml('Generated image:', d.provider, d.image_data);
+        }} else {{
+          let res = await postChatPayload({{conv_id: currentConv, message: text, image_data: img}});
+          if (res.status === 404 && currentConv) {{ currentConv = null; res = await postChatPayload({{conv_id: null, message: text, image_data: img}}); }}
+          const data = await res.json();
+          currentConv = data.conv_id || currentConv;
+          loader.innerHTML = renderAiHtml(data.reply || data.detail || 'Error', data.provider, data.generated_image || null);
         }}
-        const data = await res.json();
-        currentConv = data.conv_id || currentConv;
-        const replyText = data.reply || data.detail || 'Error';
-        loader.innerHTML = renderAiHtml(replyText, data.provider);
-        enhanceCodeBlocks(loader);
       }} catch (err) {{
         const msg = String(err || '');
-        loader.textContent = msg.includes('Failed to fetch')
-          ? 'Server waking up (cold start). 10-20s kazhinju വീണ്ടും അയക്കുക.'
-          : 'Network error: ' + msg;
-      }} finally {{
-        inp.disabled = false;
-        sendBtn.disabled = false;
-        inp.focus();
-        box.scrollTop = box.scrollHeight;
-        loadConvs();
-      }}
+        loader.textContent = msg.includes('Failed to fetch') ? 'Server waking up. 10-20s kazhinju വീണ്ടും അയക്കുക.' : 'Error: ' + msg;
+      }} finally {{ inp.disabled = false; sendBtn.disabled = false; inp.focus(); box.scrollTop = box.scrollHeight; loadConvs(); }}
     }}
-
     loadConvs();
   </script>
 </body>
@@ -681,10 +636,11 @@ def ui():
 
 @app.get("/api/convs")
 def list_convs():
+    cleanup_old_chats()
     conn = db()
     rows = conn.execute("SELECT id, title FROM convs ORDER BY created_at DESC").fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    return [{"id": _row_val(r, "id"), "title": _row_val(r, "title")} for r in rows]
 
 
 @app.delete("/api/convs/{conv_id}")
@@ -705,25 +661,44 @@ def get_msgs(conv_id: str):
         (conv_id,),
     ).fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    return [
+        {
+            "role": _row_val(r, "role"),
+            "content": _row_val(r, "content"),
+            "provider": _row_val(r, "provider"),
+            "image_data": _row_val(r, "image_data"),
+        }
+        for r in rows
+    ]
 
 
 @app.post("/api/chat")
 async def chat(req: ChatIn):
     global CACHED_GROQ_MODEL
+    cleanup_old_chats()
     now = datetime.now(timezone.utc).isoformat()
+    save_memory_if_explicit(req.message)
+
+    img_prompt = wants_image_gen(req.message) if not req.image_data else None
+    if img_prompt:
+        try:
+            gen_img = await generate_free_image(img_prompt)
+            return {"conv_id": req.conv_id, "reply": f"Generated: **{img_prompt}**", "provider": "pollinations-free", "generated_image": gen_img}
+        except Exception as e:
+            raise HTTPException(502, f"Image generation failed: {e}")
+
     conn = db()
     conv_id = req.conv_id
-    title = (req.message or "Media chat")[:35]
+    title = (req.message or "Photo search")[:35]
     if not conv_id:
         conv_id = str(uuid.uuid4())
     conn.execute(
-        "INSERT OR IGNORE INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?)",
+        "INSERT INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?) ON CONFLICT (id) DO NOTHING" if conn.is_pg else "INSERT OR IGNORE INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?)",
         (conv_id, title, now),
     )
     row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
     conn.execute(
-        "INSERT INTO msgs VALUES (?, ?, 'user', ?, NULL, ?, ?)",
+        "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'user', ?, NULL, ?, ?)",
         (str(uuid.uuid4()), conv_id, req.message, req.image_data, now),
     )
     recent = conn.execute(
@@ -731,20 +706,35 @@ async def chat(req: ChatIn):
         (conv_id,),
     ).fetchall()
     hist = "\n".join(
-        f"{r['role']}: {r['content']}"
+        f"{_row_val(r, 'role')}: {_row_val(r, 'content')}"
         for r in reversed(recent)
-        if not looks_arabic_heavy(r["content"] or "") and not looks_repeat_loop(r["content"] or "")
+        if not looks_arabic_heavy(_row_val(r, "content") or "") and not looks_repeat_loop(_row_val(r, "content") or "")
     )
-    clean_summary = sanitize_summary(row["summary"] if row else "")
+    clean_summary = sanitize_summary(_row_val(row, "summary", ""))
+    mem_text = get_memories()
+
+    live_ctx = []
+    if wants_web_search(req.message):
+        w = await fetch_weather_tvm()
+        if w:
+            live_ctx.append(w)
+        s = await fetch_ddg_search(req.message)
+        if s:
+            live_ctx.append(f"Web search:\n{s}")
+
     prompt = (
-        f"Summary: {clean_summary}\nRecent:\n{hist}\nUser: {req.message or 'Analyze the attached image.'}"
-        if clean_summary
-        else f"Recent:\n{hist}\nUser: {req.message or 'Analyze the attached image.'}"
+        (f"Memories:\n{mem_text}\n" if mem_text else "")
+        + (f"Summary: {clean_summary}\n" if clean_summary else "")
+        + (f"Live context:\n" + "\n".join(live_ctx) + "\n" if live_ctx else "")
+        + f"Recent:\n{hist}\nUser: {req.message or 'Identify and search everything visible in this image.'}"
     )
     ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
     system_prompt = (
-        f"You are {APP_NAME}. Current time: {ist_now}. Location: Thiruvananthapuram, India. "
-        "Reply only in simple Malayalam, Manglish, or English. Use ``` code blocks for code."
+        f"You are {APP_NAME}, a warm, human-like personal assistant and accurate exam mentor. "
+        f"Current time: {ist_now}. Location: Thiruvananthapuram, India. "
+        "For photos: extract visible text/OCR, identify objects accurately, never guess hidden facts. "
+        "For exams: give clear step-by-step reasoning, verify formulas, and mark uncertainty explicitly. "
+        "Reply in natural Malayalam, Manglish, or English. Use ``` code blocks for code."
     )
     try:
         reply, provider = await generate(prompt, system_prompt, req.image_data)
@@ -754,28 +744,14 @@ async def chat(req: ChatIn):
         conn.close()
         raise HTTPException(502, str(e))
     conn.execute(
-        "INSERT INTO msgs VALUES (?, ?, 'assistant', ?, ?, NULL, ?)",
-        (
-            str(uuid.uuid4()),
-            conv_id,
-            reply,
-            provider,
-            datetime.now(timezone.utc).isoformat(),
-        ),
+        "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, NULL, ?)",
+        (str(uuid.uuid4()), conv_id, reply, provider, datetime.now(timezone.utc).isoformat()),
     )
-    total_msgs = conn.execute(
-        "SELECT COUNT(*) AS c FROM msgs WHERE conv_id = ?", (conv_id,)
-    ).fetchone()["c"]
     conn.commit()
     conn.close()
-
-    if total_msgs >= 10 and total_msgs % 4 == 0:
-        asyncio.create_task(update_rolling_summary(conv_id, clean_summary, recent))
-
     return {"conv_id": conv_id, "reply": reply, "provider": provider}
 
 
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run(app, host="0.0.0.0", port=8000)
