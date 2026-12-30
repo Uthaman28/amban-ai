@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -40,7 +41,6 @@ HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell").strip()
 POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 APP_NAME = "AMBAN.AI"
-app = FastAPI()
 
 CACHED_GEMINI_MODELS: list[str] = []
 CACHED_GEMINI_TS = 0.0
@@ -50,12 +50,39 @@ CLEANUP_INTERVAL_SEC = 6 * 3600
 
 IMAGE_CACHE: dict[str, tuple[float, str, str]] = {}
 IMAGE_CACHE_TTL_SEC = 1800
+IMAGE_CACHE_MAX = 24
 _SQLITE_LOCK = threading.Lock()
 _SQLITE_CONN: sqlite3.Connection | None = None
+HTTP_CLIENT: httpx.AsyncClient | None = None
 
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 REPEAT_LOOP_RE = re.compile(r"(.{2,12})\1{4,}")
 PIN_RE = re.compile(r"\b([1-9][0-9]{5})\b")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global HTTP_CLIENT
+    HTTP_CLIENT = httpx.AsyncClient(
+        timeout=httpx.Timeout(18.0, connect=4.0),
+        limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
+        follow_redirects=True,
+    )
+    try:
+        yield
+    finally:
+        if HTTP_CLIENT is not None:
+            await HTTP_CLIENT.aclose()
+            HTTP_CLIENT = None
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+def get_http() -> httpx.AsyncClient:
+    if HTTP_CLIENT is None:
+        return httpx.AsyncClient(timeout=httpx.Timeout(18.0, connect=4.0), follow_redirects=True)
+    return HTTP_CLIENT
 
 
 class DBConn:
@@ -259,19 +286,27 @@ def enhance_image_prompt(prompt: str) -> str:
     return f"{base}, {style_hint}"[:500]
 
 
+def _cache_image(key: str, data_url: str, prov: str):
+    now = time.monotonic()
+    if len(IMAGE_CACHE) >= IMAGE_CACHE_MAX:
+        oldest = min(IMAGE_CACHE.items(), key=lambda kv: kv[1][0])[0]
+        IMAGE_CACHE.pop(oldest, None)
+    IMAGE_CACHE[key] = (now, data_url, prov)
+
+
 async def fetch_pincode_info(pin: str) -> str:
+    client = get_http()
     try:
-        async with httpx.AsyncClient(timeout=4.5) as client:
-            r = await client.get(f"https://api.postalpincode.in/pincode/{pin}")
-            r.raise_for_status()
-            data = r.json() or []
-            if not data or data[0].get("Status") != "Success":
-                return f"India Post API: PIN {pin} not found."
-            offices = data[0].get("PostOffice") or []
-            names = ", ".join(o.get("Name", "") for o in offices[:6] if o.get("Name"))
-            dist = offices[0].get("District", "")
-            state = offices[0].get("State", "")
-            return f"Verified India Post ({pin}): District={dist}, State={state}, PostOffices={names}"
+        r = await client.get(f"https://api.postalpincode.in/pincode/{pin}", timeout=4.5)
+        r.raise_for_status()
+        data = r.json() or []
+        if not data or data[0].get("Status") != "Success":
+            return f"India Post API: PIN {pin} not found."
+        offices = data[0].get("PostOffice") or []
+        names = ", ".join(o.get("Name", "") for o in offices[:6] if o.get("Name"))
+        dist = offices[0].get("District", "")
+        state = offices[0].get("State", "")
+        return f"Verified India Post ({pin}): District={dist}, State={state}, PostOffices={names}"
     except Exception:
         return f"India Post API: unreachable for {pin}; do not guess."
 
@@ -280,16 +315,16 @@ async def fetch_postoffice_by_name(place: str) -> str:
     q = place.strip()
     if not q:
         return ""
+    client = get_http()
     try:
-        async with httpx.AsyncClient(timeout=4.5) as client:
-            r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}")
-            r.raise_for_status()
-            data = r.json() or []
-            if not data or data[0].get("Status") != "Success":
-                return ""
-            offices = data[0].get("PostOffice") or []
-            items = [f"{o.get('Name')} ({o.get('District')}, {o.get('State')}) - PIN {o.get('Pincode')}" for o in offices[:6]]
-            return "Verified India Post Offices: " + " | ".join(items)
+        r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}", timeout=4.5)
+        r.raise_for_status()
+        data = r.json() or []
+        if not data or data[0].get("Status") != "Success":
+            return ""
+        offices = data[0].get("PostOffice") or []
+        items = [f"{o.get('Name')} ({o.get('District')}, {o.get('State')}) - PIN {o.get('Pincode')}" for o in offices[:6]]
+        return "Verified India Post Offices: " + " | ".join(items)
     except Exception:
         return ""
 
@@ -318,18 +353,20 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
     if not q:
         return None
     query = q if "kerala" in q.lower() or "india" in q.lower() else f"{q}, Kerala, India"
+    client = get_http()
     try:
-        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "AMBAN-AI/1.0"}) as client:
-            r = await client.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={"q": query, "format": "json", "limit": 1},
-            )
-            r.raise_for_status()
-            arr = r.json() or []
-            if not arr:
-                return None
-            item = arr[0]
-            return float(item["lat"]), float(item["lon"]), item.get("display_name", q).split(",")[0]
+        r = await client.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": query, "format": "json", "limit": 1},
+            headers={"User-Agent": "AMBAN-AI/1.0"},
+            timeout=4.0,
+        )
+        r.raise_for_status()
+        arr = r.json() or []
+        if not arr:
+            return None
+        item = arr[0]
+        return float(item["lat"]), float(item["lon"]), item.get("display_name", q).split(",")[0]
     except Exception:
         return None
 
@@ -342,22 +379,23 @@ async def fetch_route_info(orig: str, dest: str) -> str:
     lat1, lon1, name1 = g1
     lat2, lon2, name2 = g2
     maps_url = f"https://www.google.com/maps/dir/?api=1&origin={quote(name1)}&destination={quote(name2)}&travelmode=driving"
+    client = get_http()
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            r = await client.get(
-                f"https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}",
-                params={"overview": "false"},
-            )
-            r.raise_for_status()
-            routes = r.json().get("routes") or []
-            if not routes:
-                return f"Verified Route: unavailable. Check Maps: {maps_url}"
-            km = routes[0]["distance"] / 1000.0
-            car_min = routes[0]["duration"] / 60.0
-            return (
-                f"Verified Route ({name1} -> {name2}): ~{km:.1f} km, driving ~{car_min:.0f} min. "
-                f"Check Maps for KSRTC/bus/bike/train: {maps_url}"
-            )
+        r = await client.get(
+            f"https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}",
+            params={"overview": "false"},
+            timeout=5.0,
+        )
+        r.raise_for_status()
+        routes = r.json().get("routes") or []
+        if not routes:
+            return f"Verified Route: unavailable. Check Maps: {maps_url}"
+        km = routes[0]["distance"] / 1000.0
+        car_min = routes[0]["duration"] / 60.0
+        return (
+            f"Verified Route ({name1} -> {name2}): ~{km:.1f} km, driving ~{car_min:.0f} min. "
+            f"Check Maps for KSRTC/bus/bike/train: {maps_url}"
+        )
     except Exception:
         return f"Verified Route: unavailable. Check Maps: {maps_url}"
 
@@ -398,20 +436,21 @@ def wants_web_search(text: str) -> bool:
 
 
 async def fetch_weather_tvm() -> str:
+    client = get_http()
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            r = await client.get(
-                "https://api.open-meteo.com/v1/forecast",
-                params={
-                    "latitude": 8.5241,
-                    "longitude": 76.9366,
-                    "current": "temperature_2m,weather_code,wind_speed_10m",
-                    "timezone": "Asia/Kolkata",
-                },
-            )
-            r.raise_for_status()
-            cur = r.json().get("current", {})
-            return f"TVM Weather: {cur.get('temperature_2m')}C, wind {cur.get('wind_speed_10m')} km/h"
+        r = await client.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": 8.5241,
+                "longitude": 76.9366,
+                "current": "temperature_2m,weather_code,wind_speed_10m",
+                "timezone": "Asia/Kolkata",
+            },
+            timeout=3.0,
+        )
+        r.raise_for_status()
+        cur = r.json().get("current", {})
+        return f"TVM Weather: {cur.get('temperature_2m')}C, wind {cur.get('wind_speed_10m')} km/h"
     except Exception:
         return ""
 
@@ -420,21 +459,23 @@ async def fetch_ddg_search(query: str) -> str:
     q = (query or "").strip()
     if not q:
         return ""
+    client = get_http()
     try:
-        async with httpx.AsyncClient(timeout=3.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
-            r = await client.get(
-                "https://api.duckduckgo.com/",
-                params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
-            )
-            r.raise_for_status()
-            d = r.json()
-            parts = []
-            if d.get("AbstractText"):
-                parts.append(d["AbstractText"])
-            for item in (d.get("RelatedTopics") or [])[:3]:
-                if isinstance(item, dict) and item.get("Text"):
-                    parts.append(item["Text"])
-            return "\n".join(parts)[:900]
+        r = await client.get(
+            "https://api.duckduckgo.com/",
+            params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=3.5,
+        )
+        r.raise_for_status()
+        d = r.json()
+        parts = []
+        if d.get("AbstractText"):
+            parts.append(d["AbstractText"])
+        for item in (d.get("RelatedTopics") or [])[:3]:
+            if isinstance(item, dict) and item.get("Text"):
+                parts.append(item["Text"])
+        return "\n".join(parts)[:900]
     except Exception:
         return ""
 
@@ -446,16 +487,16 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
     discovered: list[str] = []
 
     if force_refresh or not CACHED_GEMINI_MODELS or (now - CACHED_GEMINI_TS) > 1800:
+        client = get_http()
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
-                r.raise_for_status()
-                models = r.json().get("models", [])
-                discovered = [
-                    m.get("name", "").removeprefix("models/")
-                    for m in models
-                    if m.get("name") and "generateContent" in m.get("supportedGenerationMethods", [])
-                ]
+            r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}", timeout=5.0)
+            r.raise_for_status()
+            models = r.json().get("models", [])
+            discovered = [
+                m.get("name", "").removeprefix("models/")
+                for m in models
+                if m.get("name") and "generateContent" in m.get("supportedGenerationMethods", [])
+            ]
         except Exception:
             discovered = []
 
@@ -493,22 +534,23 @@ async def pick_groq_model(key: str) -> str:
         return forced
     if CACHED_GROQ_MODEL:
         return CACHED_GROQ_MODEL
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        r = await client.get(
-            "https://api.groq.com/openai/v1/models",
-            headers={"Authorization": f"Bearer {key}"},
-        )
-        r.raise_for_status()
-        ids = [m.get("id", "") for m in r.json().get("data", []) if m.get("id")]
-        skip = ("orpheus", "whisper", "playai", "guard", "tts", "safeguard", "audio", "arabic", "8b")
-        for pref in ("llama-3.3-70b-versatile", "llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b", "gemma2-9b-it"):
-            if pref in ids:
-                CACHED_GROQ_MODEL = pref
-                return pref
-        for mid in ids:
-            if not any(s in mid.lower() for s in skip):
-                CACHED_GROQ_MODEL = mid
-                return mid
+    client = get_http()
+    r = await client.get(
+        "https://api.groq.com/openai/v1/models",
+        headers={"Authorization": f"Bearer {key}"},
+        timeout=5.0,
+    )
+    r.raise_for_status()
+    ids = [m.get("id", "") for m in r.json().get("data", []) if m.get("id")]
+    skip = ("orpheus", "whisper", "playai", "guard", "tts", "safeguard", "audio", "arabic", "8b")
+    for pref in ("llama-3.3-70b-versatile", "llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b", "gemma2-9b-it"):
+        if pref in ids:
+            CACHED_GROQ_MODEL = pref
+            return pref
+    for mid in ids:
+        if not any(s in mid.lower() for s in skip):
+            CACHED_GROQ_MODEL = mid
+            return mid
     raise RuntimeError("No Groq chat model found")
 
 
@@ -529,31 +571,31 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     payload = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.35},
+        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 1200},
     }
+    client = get_http()
     last_err = ""
-    async with httpx.AsyncClient(timeout=httpx.Timeout(13.0, connect=3.5)) as client:
-        for idx, model in enumerate(candidates):
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            try:
-                r = await client.post(url, json=payload)
-                if r.status_code in (400, 404, 429, 503):
-                    last_err = f"{model}: HTTP {r.status_code}"
-                    if r.status_code == 404 and idx == 0:
-                        candidates = await get_gemini_candidates(key, force_refresh=True)
-                    continue
-                r.raise_for_status()
-                reply = clean_ai_reply(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-                if has_repetition_loop(reply):
-                    last_err = f"{model}: repetition loop"
-                    continue
-                if model in CACHED_GEMINI_MODELS:
-                    CACHED_GEMINI_MODELS.remove(model)
-                    CACHED_GEMINI_MODELS.insert(0, model)
-                return reply, f"gemini:{model}"
-            except Exception as e:
-                last_err = f"{model}: {type(e).__name__}: {e}"
+    for idx, model in enumerate(candidates):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        try:
+            r = await client.post(url, json=payload, timeout=13.0)
+            if r.status_code in (400, 404, 429, 503):
+                last_err = f"{model}: HTTP {r.status_code}"
+                if r.status_code == 404 and idx == 0:
+                    candidates = await get_gemini_candidates(key, force_refresh=True)
                 continue
+            r.raise_for_status()
+            reply = clean_ai_reply(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+            if has_repetition_loop(reply):
+                last_err = f"{model}: repetition loop"
+                continue
+            if model in CACHED_GEMINI_MODELS:
+                CACHED_GEMINI_MODELS.remove(model)
+                CACHED_GEMINI_MODELS.insert(0, model)
+            return reply, f"gemini:{model}"
+        except Exception as e:
+            last_err = f"{model}: {type(e).__name__}: {e}"
+            continue
     raise RuntimeError(last_err or "All Gemini models failed")
 
 
@@ -565,31 +607,33 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[s
     if not key:
         raise RuntimeError("Missing GROQ_API_KEY")
     model = await pick_groq_model(key)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=3.5)) as client:
-        for attempt in range(2):
-            r = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}"},
-                json={
-                    "model": model,
-                    "temperature": 0.15,
-                    "frequency_penalty": 0.6,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": prompt},
-                    ],
-                },
-            )
-            if r.status_code in (400, 404) and attempt == 0:
-                CACHED_GROQ_MODEL = None
-                model = await pick_groq_model(key)
-                continue
-            r.raise_for_status()
-            reply = clean_ai_reply(r.json()["choices"][0]["message"]["content"])
-            if looks_arabic_heavy(reply) or has_repetition_loop(reply):
-                CACHED_GROQ_MODEL = None
-                raise RuntimeError("Groq output failed quality/loop check")
-            return reply, f"groq:{model}"
+    client = get_http()
+    for attempt in range(2):
+        r = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {key}"},
+            json={
+                "model": model,
+                "temperature": 0.15,
+                "frequency_penalty": 0.6,
+                "max_tokens": 1100,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+            },
+            timeout=10.0,
+        )
+        if r.status_code in (400, 404) and attempt == 0:
+            CACHED_GROQ_MODEL = None
+            model = await pick_groq_model(key)
+            continue
+        r.raise_for_status()
+        reply = clean_ai_reply(r.json()["choices"][0]["message"]["content"])
+        if looks_arabic_heavy(reply) or has_repetition_loop(reply):
+            CACHED_GROQ_MODEL = None
+            raise RuntimeError("Groq output failed quality/loop check")
+        return reply, f"groq:{model}"
     raise RuntimeError("Groq retry exhausted")
 
 
@@ -611,24 +655,24 @@ async def generate(prompt: str, system: str, image_data: str | None = None):
 async def generate_hf_image(prompt: str) -> tuple[str, str]:
     if not HF_TOKEN:
         raise RuntimeError("Missing HF_TOKEN")
+    client = get_http()
     headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
     urls = [
         f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}",
         f"https://api-inference.huggingface.co/models/{HF_IMAGE_MODEL}",
     ]
     last_err = None
-    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=6.0)) as client:
-        for url in urls:
-            try:
-                r = await client.post(url, headers=headers, json={"inputs": prompt})
-                r.raise_for_status()
-                ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
-                if not ctype.startswith("image/"):
-                    raise RuntimeError(f"Non-image response: {ctype}")
-                b64 = base64.b64encode(r.content).decode("ascii")
-                return f"data:{ctype};base64,{b64}", "hf-flux"
-            except Exception as e:
-                last_err = e
+    for url in urls:
+        try:
+            r = await client.post(url, headers=headers, json={"inputs": prompt}, timeout=32.0)
+            r.raise_for_status()
+            ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
+            if not ctype.startswith("image/"):
+                raise RuntimeError(f"Non-image response: {ctype}")
+            b64 = base64.b64encode(r.content).decode("ascii")
+            return f"data:{ctype};base64,{b64}", "hf-flux"
+        except Exception as e:
+            last_err = e
     raise RuntimeError(str(last_err))
 
 
@@ -644,7 +688,7 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
     if HF_TOKEN:
         try:
             data_url, prov = await generate_hf_image(refined)
-            IMAGE_CACHE[cache_key] = (now, data_url, prov)
+            _cache_image(cache_key, data_url, prov)
             return data_url, prov
         except Exception as e:
             errors.append(f"hf: {type(e).__name__}: {e}")
@@ -655,20 +699,20 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
         f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=768&height=768&nologo=true",
     ]
     headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0), follow_redirects=True) as client:
-        for url in endpoints:
-            try:
-                r = await client.get(url, headers=headers)
-                r.raise_for_status()
-                ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
-                if not ctype.startswith("image/"):
-                    raise RuntimeError(f"Non-image response: {ctype}")
-                b64 = base64.b64encode(r.content).decode("ascii")
-                data_url = f"data:{ctype};base64,{b64}"
-                IMAGE_CACHE[cache_key] = (now, data_url, "pollinations")
-                return data_url, "pollinations"
-            except Exception as e:
-                errors.append(f"pollinations: {type(e).__name__}: {e}")
+    client = get_http()
+    for url in endpoints:
+        try:
+            r = await client.get(url, headers=headers, timeout=18.0)
+            r.raise_for_status()
+            ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
+            if not ctype.startswith("image/"):
+                raise RuntimeError(f"Non-image response: {ctype}")
+            b64 = base64.b64encode(r.content).decode("ascii")
+            data_url = f"data:{ctype};base64,{b64}"
+            _cache_image(cache_key, data_url, "pollinations")
+            return data_url, "pollinations"
+        except Exception as e:
+            errors.append(f"pollinations: {type(e).__name__}: {e}")
     raise RuntimeError(" | ".join(errors))
 
 
@@ -708,11 +752,11 @@ def build_system_prompt() -> str:
 async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_data: str | None) -> tuple[str, str]:
     row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
     recent = conn.execute(
-        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 6",
+        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 4",
         (conv_id,),
     ).fetchall()
     hist = "\n".join(
-        f"{_row_val(r, 'role')}: {_row_val(r, 'content')}"
+        f"{_row_val(r, 'role')}: {_row_val(r, 'content')[:450]}"
         for r in reversed(recent)
         if not looks_arabic_heavy(_row_val(r, "content") or "") and not has_repetition_loop(_row_val(r, "content") or "")
     )
@@ -737,10 +781,8 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
         coros.append(fetch_route_info(*route_pair))
 
     if wants_web_search(user_message):
-        tags.append("weather")
-        coros.append(fetch_weather_tvm())
-        tags.append("ddg")
-        coros.append(fetch_ddg_search(user_message))
+        tags.extend(["weather", "ddg"])
+        coros.extend([fetch_weather_tvm(), fetch_ddg_search(user_message)])
 
     live_ctx = []
     if coros:
@@ -777,6 +819,7 @@ def healthz():
         "groq_key_set": bool(os.getenv("GROQ_API_KEY", "").strip()),
         "cached_gemini_models": CACHED_GEMINI_MODELS,
         "cached_groq_model": CACHED_GROQ_MODEL,
+        "image_cache_items": len(IMAGE_CACHE),
     }
 
 
@@ -830,42 +873,71 @@ def ui():
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <style>
+    :root {{
+      --bg: #0b0f17;
+      --panel: rgba(17, 24, 39, 0.92);
+      --panel-2: rgba(30, 41, 59, 0.72);
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-2: #06b6d4;
+      --user-bg: linear-gradient(135deg, #2563eb, #1d4ed8);
+    }}
     * {{ box-sizing: border-box; }}
-    html, body {{ height: 100dvh; margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; }}
+    html, body {{ height: 100dvh; margin: 0; overflow: hidden; font-family: Inter, system-ui, -apple-system, sans-serif; background: radial-gradient(circle at 15% 0%, rgba(16,185,129,0.12), transparent 40%), radial-gradient(circle at 85% 10%, rgba(37,99,235,0.14), transparent 42%), var(--bg); color: var(--text); }}
     .app {{ display: flex; height: 100dvh; width: 100%; position: relative; }}
-    aside {{ width: 275px; flex-shrink: 0; background: #1b1b1b; padding: 12px; border-right: 1px solid #333; display: flex; flex-direction: column; z-index: 30; gap: 8px; }}
+    aside {{ width: 290px; flex-shrink: 0; background: var(--panel); backdrop-filter: blur(14px); padding: 14px; border-right: 1px solid var(--border); display: flex; flex-direction: column; z-index: 30; gap: 10px; }}
     .side-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
-    .close-side {{ display: none; background: #262626; color: #fff; border: 1px solid #444; border-radius: 6px; padding: 4px 8px; cursor: pointer; }}
+    .brand-badge {{ display: flex; align-items: center; gap: 8px; font-weight: 700; letter-spacing: 0.2px; }}
+    .dot {{ width: 9px; height: 9px; border-radius: 999px; background: var(--accent); box-shadow: 0 0 10px var(--accent); }}
+    .close-side {{ display: none; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 4px 9px; cursor: pointer; }}
     #newChatBtn {{ display: none; width: 100%; }}
-    #list {{ flex: 1; overflow-y: auto; }}
-    .task-box {{ border-top: 1px solid #333; padding-top: 8px; max-height: 180px; overflow-y: auto; }}
-    .task-row {{ display: flex; align-items: center; gap: 6px; font-size: 12px; background: #242424; padding: 6px 8px; border-radius: 7px; margin-top: 5px; }}
+    #list {{ flex: 1; overflow-y: auto; padding-right: 2px; }}
+    .section-lbl {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 700; margin: 4px 0; }}
+    .task-box {{ border-top: 1px solid var(--border); padding-top: 10px; max-height: 185px; overflow-y: auto; }}
+    .task-row {{ display: flex; align-items: center; gap: 6px; font-size: 12px; background: var(--panel-2); border: 1px solid var(--border); padding: 7px 9px; border-radius: 10px; margin-top: 6px; }}
     main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100dvh; }}
-    .topbar {{ display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #262626; background: #161616; }}
-    .menu-btn {{ background: #222; color: #fff; border: 1px solid #444; border-radius: 8px; padding: 7px 10px; cursor: pointer; font-size: 14px; }}
-    #msgs {{ flex: 1; padding: 14px; overflow-y: auto; }}
-    .msg {{ margin: 10px 0; padding: 11px 13px; border-radius: 12px; max-width: 84%; line-height: 1.55; overflow-wrap: anywhere; }}
-    .user {{ background: #2563eb; margin-left: auto; white-space: pre-wrap; }}
-    .ai {{ background: #222; border: 1px solid #333; }}
-    .msg img {{ max-width: 100%; max-height: 320px; border-radius: 8px; display: block; margin: 8px 0; }}
-    .ai-footer, .user-footer {{ margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: #9ca3af; }}
+    .topbar {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid var(--border); background: rgba(11, 15, 23, 0.78); backdrop-filter: blur(12px); }}
+    .topbar-left {{ display: flex; align-items: center; gap: 10px; }}
+    .mode-pill {{ font-size: 11px; color: #a7f3d0; background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.3); padding: 3px 9px; border-radius: 999px; font-weight: 600; }}
+    .menu-btn {{ background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 7px 11px; cursor: pointer; font-size: 14px; transition: 0.15s ease; }}
+    .menu-btn:hover {{ border-color: rgba(16,185,129,0.5); }}
+    #msgs {{ flex: 1; padding: 18px 16px; overflow-y: auto; scroll-behavior: smooth; }}
+    .empty-state {{ max-width: 620px; margin: 10vh auto; text-align: center; padding: 24px; border: 1px solid var(--border); border-radius: 18px; background: rgba(17, 24, 39, 0.65); }}
+    .empty-state h2 {{ margin: 0 0 8px; font-size: 20px; }}
+    .empty-state p {{ margin: 0 0 16px; color: var(--muted); font-size: 13px; }}
+    .chips {{ display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }}
+    .chip {{ background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 999px; padding: 7px 13px; font-size: 12px; cursor: pointer; transition: 0.15s ease; }}
+    .chip:hover {{ border-color: var(--accent); transform: translateY(-1px); }}
+    .msg {{ margin: 12px 0; padding: 12px 15px; border-radius: 15px; max-width: min(84%, 780px); line-height: 1.6; overflow-wrap: anywhere; box-shadow: 0 6px 20px rgba(0,0,0,0.22); }}
+    .user {{ background: var(--user-bg); margin-left: auto; white-space: pre-wrap; border-bottom-right-radius: 4px; }}
+    .ai {{ background: rgba(17, 24, 39, 0.9); border: 1px solid var(--border); border-bottom-left-radius: 4px; }}
+    .ai pre {{ background: #090d16; padding: 10px; border-radius: 10px; overflow-x: auto; border: 1px solid var(--border); }}
+    .msg img {{ max-width: 100%; max-height: 360px; border-radius: 11px; display: block; margin: 10px 0; border: 1px solid var(--border); }}
+    .ai-footer, .user-footer {{ margin-top: 9px; display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 11px; color: var(--muted); }}
     .user-footer {{ justify-content: flex-end; color: #dbeafe; }}
-    .speak-btn, .dl-btn, .edit-btn, .retry-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }}
-    .edit-btn {{ background: rgba(0,0,0,0.28); border-color: rgba(255,255,255,0.28); color: #fff; }}
-    .dl-btn {{ background: #10b981; color: #000; border: none; font-weight: 700; }}
-    .edit-box {{ width: 100%; min-height: 64px; padding: 8px; border-radius: 8px; border: 1px solid #93c5fd; background: #1e3a8a; color: #fff; font: inherit; resize: vertical; }}
-    .conv-row {{ display: flex; align-items: center; gap: 6px; margin-top: 6px; background: #242424; border-radius: 8px; padding: 7px 8px; }}
+    .speak-btn, .dl-btn, .edit-btn, .retry-btn {{ background: var(--panel-2); color: #e2e8f0; border: 1px solid var(--border); border-radius: 7px; padding: 4px 10px; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; transition: 0.15s ease; }}
+    .speak-btn:hover, .retry-btn:hover {{ border-color: var(--accent-2); }}
+    .edit-btn {{ background: rgba(15,23,42,0.45); border-color: rgba(255,255,255,0.28); color: #fff; }}
+    .dl-btn {{ background: linear-gradient(135deg, #10b981, #059669); color: #03110c; border: none; font-weight: 700; }}
+    .edit-box {{ width: 100%; min-height: 68px; padding: 9px; border-radius: 10px; border: 1px solid #93c5fd; background: rgba(15,23,42,0.65); color: #fff; font: inherit; resize: vertical; }}
+    .conv-row {{ display: flex; align-items: center; gap: 6px; margin-top: 6px; background: var(--panel-2); border: 1px solid transparent; border-radius: 10px; padding: 8px 9px; transition: 0.15s ease; }}
+    .conv-row.active {{ border-color: rgba(16,185,129,0.55); background: rgba(16,185,129,0.12); }}
     .conv-title {{ flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }}
-    .del-btn {{ background: transparent; color: #f87171; border: 1px solid #522; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; }}
-    #previewBar {{ display: none; align-items: center; gap: 10px; padding: 8px 12px; background: #191919; border-top: 1px solid #333; }}
-    #previewBar img {{ height: 50px; border-radius: 6px; }}
-    form {{ display: flex; gap: 6px; padding: 10px; border-top: 1px solid #333; background: #161616; align-items: center; }}
-    input[type="text"] {{ flex: 1; padding: 11px 12px; border-radius: 8px; border: 1px solid #444; background: #1b1b1b; color: #fff; min-width: 0; font-size: 15px; }}
-    .icon-btn {{ padding: 10px; border-radius: 8px; border: 1px solid #444; background: #222; color: #fff; cursor: pointer; font-size: 14px; }}
-    button.primary {{ padding: 10px 13px; border-radius: 8px; border: none; background: #10b981; color: #000; font-weight: 700; cursor: pointer; }}
-    #backdrop {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 20; }}
+    .del-btn {{ background: transparent; color: #f87171; border: 1px solid rgba(248,113,113,0.3); padding: 4px 8px; border-radius: 7px; cursor: pointer; font-size: 11px; }}
+    #previewBar {{ display: none; align-items: center; gap: 10px; padding: 8px 14px; background: rgba(15,23,42,0.92); border-top: 1px solid var(--border); }}
+    #previewBar img {{ height: 48px; border-radius: 8px; border: 1px solid var(--border); }}
+    form {{ display: flex; gap: 7px; padding: 11px 14px; border-top: 1px solid var(--border); background: rgba(11,15,23,0.9); backdrop-filter: blur(12px); align-items: center; }}
+    input[type="text"] {{ flex: 1; padding: 11px 14px; border-radius: 11px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); min-width: 0; font-size: 15px; outline: none; transition: 0.15s ease; }}
+    input[type="text"]:focus {{ border-color: var(--accent); box-shadow: 0 0 0 3px rgba(16,185,129,0.14); }}
+    .icon-btn {{ padding: 10px 11px; border-radius: 11px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); cursor: pointer; font-size: 14px; transition: 0.15s ease; }}
+    .icon-btn:hover {{ border-color: var(--accent-2); }}
+    button.primary {{ padding: 10px 15px; border-radius: 11px; border: none; background: linear-gradient(135deg, #10b981, #059669); color: #03110c; font-weight: 700; cursor: pointer; transition: 0.15s ease; }}
+    button.primary:hover {{ filter: brightness(1.06); }}
+    #backdrop {{ display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.62); z-index: 20; }}
     @media (max-width: 768px) {{
-      aside {{ position: fixed; top: 0; left: 0; bottom: 0; width: 78vw; max-width: 300px; transform: translateX(-100%); transition: transform 0.2s ease; }}
+      aside {{ position: fixed; top: 0; left: 0; bottom: 0; width: 80vw; max-width: 305px; transform: translateX(-100%); transition: transform 0.2s ease; }}
       aside.open {{ transform: translateX(0); }}
       #backdrop.open {{ display: block; }}
       .close-side {{ display: inline-block; }}
@@ -877,33 +949,36 @@ def ui():
     <div id="backdrop" onclick="closeSidebar()"></div>
     <aside id="sidebar">
       <div class="side-top">
-        <div style="font-weight:700;">Chats (2d)</div>
+        <div class="brand-badge"><span class="dot"></span><span>Chats (2d)</span></div>
         <button class="close-side" type="button" onclick="closeSidebar()">✕</button>
       </div>
       <button id="newChatBtn" class="primary" type="button" onclick="newChat()">+ New Chat</button>
       <div id="list"></div>
       <div class="task-box">
-        <div style="font-weight:700;font-size:12px;">Alarms & Tasks</div>
+        <div class="section-lbl">Alarms & Tasks</div>
         <div id="taskList"></div>
       </div>
     </aside>
     <main>
       <div class="topbar">
-        <button class="menu-btn" type="button" onclick="openSidebar()">☰</button>
-        <div style="font-weight:700;">{APP_NAME}</div>
+        <div class="topbar-left">
+          <button class="menu-btn" type="button" onclick="openSidebar()">☰</button>
+          <div class="brand-badge"><span>{APP_NAME}</span></div>
+        </div>
+        <div class="mode-pill">Bridge Mode • Fast</div>
       </div>
       <div id="msgs"></div>
       <div id="previewBar">
         <img id="previewImg" alt="preview" />
-        <span style="font-size:12px;color:#9ca3af;">Image attached</span>
+        <span style="font-size:12px;color:var(--muted);">Image attached</span>
         <button type="button" class="del-btn" onclick="clearImage()">Remove</button>
       </div>
       <form onsubmit="sendMsg(event)">
         <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
-        <button type="button" class="icon-btn" onclick="document.getElementById('fileInp').click()">📎</button>
-        <button type="button" class="icon-btn" onclick="quickGenImage()">🎨</button>
+        <button type="button" class="icon-btn" onclick="document.getElementById('fileInp').click()" title="Attach photo">📎</button>
+        <button type="button" class="icon-btn" onclick="quickGenImage()" title="Generate image">🎨</button>
         <button id="micBtn" type="button" class="icon-btn" onclick="toggleMic()" title="Voice input">🎤</button>
-        <input id="inp" type="text" placeholder="Chodikku, photo, /img, PIN, distance, alarm..." />
+        <input id="inp" type="text" placeholder="Ask anything, photo, /img, PIN, route, alarm..." />
         <button id="sendBtn" class="primary" type="submit">Send</button>
       </form>
     </main>
@@ -998,6 +1073,24 @@ def ui():
       if (!m) return 'png';
       return m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
     }}
+    function renderEmptyState() {{
+      const box = document.getElementById('msgs');
+      box.innerHTML = `
+        <div class="empty-state">
+          <h2>{APP_NAME} Ready</h2>
+          <p>Direct answers, verified PIN/route checks, alarms, voice input, and instant image generation.</p>
+          <div class="chips">
+            <button class="chip" type="button" onclick="useChip('695562 pin code')">PIN Check</button>
+            <button class="chip" type="button" onclick="useChip('Vellayambalam to Palode distance')">Route Check</button>
+            <button class="chip" type="button" onclick="useChip('remind me at 10:30 PM revise notes')">Set Alarm</button>
+            <button class="chip" type="button" onclick="useChip('/img kerala backwaters at dusk')">Generate Image</button>
+          </div>
+        </div>`;
+    }}
+    function useChip(text) {{
+      document.getElementById('inp').value = text;
+      document.getElementById('inp').focus();
+    }}
     function renderErrorBubble(el, errMsg) {{
       el.className = 'msg ai';
       el.innerHTML = `<div>${{escapeHtml(errMsg)}}</div><div class="ai-footer"><button class="retry-btn" type="button">↻ Retry</button></div>`;
@@ -1018,6 +1111,7 @@ def ui():
       const prov = msgObj.provider ? `<span>[${{escapeHtml(msgObj.provider)}}]</span>` : '';
       const retryHtml = (msgObj.id && currentConv) ? `<button class="retry-btn" type="button" data-role="retry">↻ Retry</button>` : '';
       el.innerHTML = `${{html}}${{imgHtml}}<div class="ai-footer">${{prov}}${{dlHtml}}<button class="speak-btn" type="button">🔊 Speak</button>${{retryHtml}}</div>`;
+      if (typeof hljs !== 'undefined') el.querySelectorAll('pre code').forEach(b => hljs.highlightElement(b));
       const speakBtn = el.querySelector('.speak-btn');
       if (speakBtn) speakBtn.onclick = () => speakText(raw);
       const retryBtn = el.querySelector('.retry-btn');
@@ -1159,11 +1253,12 @@ def ui():
       const res = await fetch('/api/convs'); const data = await res.json();
       const el = document.getElementById('list'); el.innerHTML = '';
       data.forEach(c => {{
-        const row = document.createElement('div'); row.className = 'conv-row';
+        const row = document.createElement('div');
+        row.className = 'conv-row' + (currentConv === c.id ? ' active' : '');
         const title = document.createElement('div'); title.className = 'conv-title'; title.textContent = c.title || 'Untitled';
         title.onclick = () => {{ openConv(c.id); closeSidebar(); }};
         const del = document.createElement('button'); del.className = 'del-btn'; del.textContent = 'Delete';
-        del.onclick = async (e) => {{ e.stopPropagation(); await fetch(`/api/convs/${{c.id}}`, {{ method: 'DELETE' }}); if (currentConv === c.id) currentConv = null; loadConvs(); }};
+        del.onclick = async (e) => {{ e.stopPropagation(); await fetch(`/api/convs/${{c.id}}`, {{ method: 'DELETE' }}); if (currentConv === c.id) {{ currentConv = null; renderEmptyState(); }} loadConvs(); }};
         row.appendChild(title); row.appendChild(del); el.appendChild(row);
       }});
       updateNewChatVisibility();
@@ -1173,15 +1268,16 @@ def ui():
       const res = await fetch(`/api/convs/${{id}}/msgs`); const msgs = await res.json();
       hasMsgsInCurrent = msgs.length > 0;
       const box = document.getElementById('msgs'); box.innerHTML = '';
+      if (!msgs.length) {{ renderEmptyState(); }}
       msgs.forEach(m => {{
         const d = document.createElement('div');
         if (m.role === 'user') {{ renderUserBubble(d, m); }}
         else {{ renderAiBubble(d, m); }}
         box.appendChild(d);
       }});
-      box.scrollTop = box.scrollHeight; updateNewChatVisibility();
+      box.scrollTop = box.scrollHeight; updateNewChatVisibility(); loadConvs();
     }}
-    function newChat() {{ currentConv = null; hasMsgsInCurrent = false; document.getElementById('msgs').innerHTML = ''; updateNewChatVisibility(); closeSidebar(); }}
+    function newChat() {{ currentConv = null; hasMsgsInCurrent = false; renderEmptyState(); updateNewChatVisibility(); closeSidebar(); loadConvs(); }}
     async function postChatPayload(payload) {{ return fetch('/api/chat', {{ method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(payload) }}); }}
     async function sendMsg(e, forceImg = false) {{
       e.preventDefault();
@@ -1193,6 +1289,7 @@ def ui():
       lastAttempt = {{text, img, forceImg}};
       inp.value = ''; clearImage(); inp.disabled = true; sendBtn.disabled = true; hasMsgsInCurrent = true; updateNewChatVisibility();
       const box = document.getElementById('msgs');
+      if (box.querySelector('.empty-state')) box.innerHTML = '';
       const u = document.createElement('div');
       renderUserBubble(u, {{content: text || '[Image]', image_data: img}});
       box.appendChild(u);
@@ -1214,6 +1311,7 @@ def ui():
         renderErrorBubble(loader, textErr);
       }} finally {{ inp.disabled = false; sendBtn.disabled = false; inp.focus(); box.scrollTop = box.scrollHeight; }}
     }}
+    renderEmptyState();
     loadConvs();
     loadTasks();
     setInterval(loadTasks, 20000);
