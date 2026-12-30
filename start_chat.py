@@ -3,6 +3,7 @@ import base64
 import os
 import re
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,6 +42,9 @@ app = FastAPI()
 
 CACHED_GEMINI_MODEL: str | None = None
 CACHED_GROQ_MODEL: str | None = None
+LAST_CLEANUP_TS = 0.0
+CLEANUP_INTERVAL_SEC = 6 * 3600
+
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 REPEAT_LOOP_RE = re.compile(r"(.{2,12})\1{4,}")
 
@@ -67,9 +71,9 @@ class DBConn:
 
 def db() -> DBConn:
     if USE_PG:
-        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=6)
         return DBConn(conn, True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=6)
     conn.row_factory = sqlite3.Row
     return DBConn(conn, False)
 
@@ -95,14 +99,16 @@ def init_db():
         conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
         conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
-        cols = [_row_val(r, "name") for r in conn.execute("PRAGMA table_info(msgs)").fetchall()]
-        if "image_data" not in cols:
-            conn.execute("ALTER TABLE msgs ADD COLUMN image_data TEXT")
     conn.commit()
     conn.close()
 
 
-def cleanup_old_chats():
+def cleanup_old_chats(force: bool = False):
+    global LAST_CLEANUP_TS
+    now_ts = time.monotonic()
+    if not force and (now_ts - LAST_CLEANUP_TS) < CLEANUP_INTERVAL_SEC:
+        return
+    LAST_CLEANUP_TS = now_ts
     cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).isoformat()
     conn = db()
     conn.execute("DELETE FROM msgs WHERE conv_id IN (SELECT id FROM convs WHERE created_at < ?)", (cutoff_iso,))
@@ -112,7 +118,7 @@ def cleanup_old_chats():
 
 
 init_db()
-cleanup_old_chats()
+cleanup_old_chats(force=True)
 
 
 class ChatIn(BaseModel):
@@ -204,7 +210,7 @@ def wants_web_search(text: str) -> bool:
 
 async def fetch_weather_tvm() -> str:
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=3.5) as client:
             r = await client.get(
                 "https://api.open-meteo.com/v1/forecast",
                 params={
@@ -226,7 +232,7 @@ async def fetch_ddg_search(query: str) -> str:
     if not q:
         return ""
     try:
-        async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
+        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": "Mozilla/5.0"}) as client:
             r = await client.get(
                 "https://api.duckduckgo.com/",
                 params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
@@ -236,10 +242,10 @@ async def fetch_ddg_search(query: str) -> str:
             parts = []
             if d.get("AbstractText"):
                 parts.append(d["AbstractText"])
-            for item in (d.get("RelatedTopics") or [])[:4]:
+            for item in (d.get("RelatedTopics") or [])[:3]:
                 if isinstance(item, dict) and item.get("Text"):
                     parts.append(item["Text"])
-            return "\n".join(parts)[:1200]
+            return "\n".join(parts)[:900]
     except Exception:
         return ""
 
@@ -252,23 +258,16 @@ async def pick_gemini_model(key: str) -> str:
         return CACHED_GEMINI_MODEL
     if CACHED_GEMINI_MODEL:
         return CACHED_GEMINI_MODEL
-    async with httpx.AsyncClient(timeout=12) as client:
+    async with httpx.AsyncClient(timeout=6.0) as client:
         r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
         r.raise_for_status()
         models = r.json().get("models", [])
-        candidates = []
-        for m in models:
-            name = m.get("name", "").removeprefix("models/")
-            methods = m.get("supportedGenerationMethods", [])
-            if name and "generateContent" in methods:
-                candidates.append(name)
-        for pref in (
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-flash-latest",
-            "gemini-1.5-flash",
-            "gemini-2.5-flash",
-        ):
+        candidates = [
+            m.get("name", "").removeprefix("models/")
+            for m in models
+            if m.get("name") and "generateContent" in m.get("supportedGenerationMethods", [])
+        ]
+        for pref in ("gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-flash-latest", "gemini-1.5-flash"):
             if pref in candidates:
                 CACHED_GEMINI_MODEL = pref
                 return pref
@@ -290,27 +289,20 @@ async def pick_groq_model(key: str) -> str:
         return forced
     if CACHED_GROQ_MODEL:
         return CACHED_GROQ_MODEL
-    async with httpx.AsyncClient(timeout=12) as client:
+    async with httpx.AsyncClient(timeout=6.0) as client:
         r = await client.get(
             "https://api.groq.com/openai/v1/models",
             headers={"Authorization": f"Bearer {key}"},
         )
         r.raise_for_status()
-        data = r.json().get("data", [])
-        ids = [m.get("id", "") for m in data if m.get("id")]
+        ids = [m.get("id", "") for m in r.json().get("data", []) if m.get("id")]
         skip = ("orpheus", "whisper", "playai", "guard", "tts", "safeguard", "audio", "arabic", "8b")
-        for pref in (
-            "llama-3.3-70b-versatile",
-            "llama-4-scout-17b-16e-instruct",
-            "qwen/qwen3-32b",
-            "gemma2-9b-it",
-        ):
+        for pref in ("llama-3.3-70b-versatile", "llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b", "gemma2-9b-it"):
             if pref in ids:
                 CACHED_GROQ_MODEL = pref
                 return pref
         for mid in ids:
-            low = mid.lower()
-            if not any(s in low for s in skip):
+            if not any(s in mid.lower() for s in skip):
                 CACHED_GROQ_MODEL = mid
                 return mid
     raise RuntimeError("No Groq chat model found")
@@ -324,14 +316,14 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
     if not key:
         raise RuntimeError("Missing GROQ_API_KEY")
     model = await pick_groq_model(key)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=8.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=4.0)) as client:
         for attempt in range(2):
             r = await client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
                 json={
                     "model": model,
-                    "temperature": 0.25,
+                    "temperature": 0.35,
                     "frequency_penalty": 0.5,
                     "messages": [
                         {"role": "system", "content": system},
@@ -371,15 +363,15 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     payload = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.35},
+        "generationConfig": {"temperature": 0.45},
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(24.0, connect=6.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(14.0, connect=4.0)) as client:
         for attempt in range(2):
             try:
                 r = await client.post(url, json=payload)
             except httpx.ReadTimeout:
                 if attempt == 0:
-                    await asyncio.sleep(0.8)
+                    await asyncio.sleep(0.3)
                     continue
                 raise
             if r.status_code in (404, 429, 503) and attempt == 0:
@@ -387,7 +379,7 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
                     CACHED_GEMINI_MODEL = None
                     model = await pick_gemini_model(key)
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.4)
                 continue
             r.raise_for_status()
             reply = clean_ai_reply(r.json()["candidates"][0]["content"]["parts"][0]["text"])
@@ -407,7 +399,7 @@ async def generate(prompt: str, system: str, image_data: str | None = None):
         try:
             return await fn(prompt, system), name
         except httpx.HTTPStatusError as e:
-            errors.append(f"{name}: HTTP {e.response.status_code} - {e.response.text[:160]}")
+            errors.append(f"{name}: HTTP {e.response.status_code} - {e.response.text[:140]}")
         except Exception as e:
             errors.append(f"{name}: {type(e).__name__}: {e}")
     raise RuntimeError(" | ".join(errors))
@@ -417,25 +409,24 @@ async def generate_hf_image(prompt: str) -> tuple[str, str]:
     if not HF_TOKEN:
         raise RuntimeError("Missing HF_TOKEN")
     clean = " ".join((prompt or "").split())[:500]
-    models_to_try = [HF_IMAGE_MODEL, "stabilityai/stable-diffusion-xl-base-1.0"]
     headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
+    urls = [
+        f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}",
+        f"https://api-inference.huggingface.co/models/{HF_IMAGE_MODEL}",
+    ]
     last_err = None
-    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
-        for model_id in dict.fromkeys(models_to_try):
-            for base_url in (
-                f"https://router.huggingface.co/hf-inference/models/{model_id}",
-                f"https://api-inference.huggingface.co/models/{model_id}",
-            ):
-                try:
-                    r = await client.post(base_url, headers=headers, json={"inputs": clean})
-                    r.raise_for_status()
-                    ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
-                    if not ctype.startswith("image/"):
-                        raise RuntimeError(f"Non-image response: {ctype}")
-                    b64 = base64.b64encode(r.content).decode("ascii")
-                    return f"data:{ctype};base64,{b64}", "hf-flux"
-                except Exception as e:
-                    last_err = e
+    async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=8.0)) as client:
+        for url in urls:
+            try:
+                r = await client.post(url, headers=headers, json={"inputs": clean})
+                r.raise_for_status()
+                ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
+                if not ctype.startswith("image/"):
+                    raise RuntimeError(f"Non-image response: {ctype}")
+                b64 = base64.b64encode(r.content).decode("ascii")
+                return f"data:{ctype};base64,{b64}", "hf-flux"
+            except Exception as e:
+                last_err = e
     raise RuntimeError(str(last_err))
 
 
@@ -454,7 +445,7 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
         f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=768&height=768&nologo=true",
     ]
     headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0), follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(22.0, connect=6.0), follow_redirects=True) as client:
         for url in endpoints:
             try:
                 r = await client.get(url, headers=headers)
@@ -484,7 +475,7 @@ def save_memory_if_explicit(message: str):
 
 def get_memories() -> str:
     conn = db()
-    rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 8").fetchall()
+    rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 6").fetchall()
     conn.close()
     return "\n".join(f"- {_row_val(r, 'fact')}" for r in rows)
 
@@ -492,19 +483,21 @@ def get_memories() -> str:
 def build_system_prompt() -> str:
     ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
     return (
-        f"You are {APP_NAME}, a warm, human-like personal assistant and accurate exam mentor. "
-        f"Current time: {ist_now}. Location: Thiruvananthapuram, India. "
-        "For photos: extract visible text/OCR, identify objects accurately, never guess hidden facts. "
-        "For exams: give clear step-by-step reasoning, verify formulas, and mark uncertainty explicitly. "
-        "Reply in clean, natural Malayalam, Manglish, or English without repeating sentences or adding role prefixes. "
-        "Use ``` code blocks for code."
+        f"You are {APP_NAME}, a warm, candid, sharp AI collaborator and exam mentor. "
+        f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
+        "Tone: friendly, grounded, direct, zero robotic fluff or lecturing. "
+        "Give the most useful answer upfront; use clean headings and short bullets when helpful. "
+        "Match the user's language naturally (Malayalam, Manglish, or English). "
+        "For photos: extract visible text/OCR accurately without guessing hidden facts. "
+        "For exams: step-by-step reasoning, verified formulas, clear uncertainty markers. "
+        "Never add role prefixes like 'Assistant:' and never repeat sentences."
     )
 
 
 async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_data: str | None) -> tuple[str, str]:
     row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
     recent = conn.execute(
-        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 8",
+        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 6",
         (conv_id,),
     ).fetchall()
     hist = "\n".join(
@@ -517,10 +510,9 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
 
     live_ctx = []
     if wants_web_search(user_message):
-        w = await fetch_weather_tvm()
+        w, s = await asyncio.gather(fetch_weather_tvm(), fetch_ddg_search(user_message))
         if w:
             live_ctx.append(w)
-        s = await fetch_ddg_search(user_message)
         if s:
             live_ctx.append(f"Web search:\n{s}")
 
@@ -572,9 +564,9 @@ def ui():
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{APP_NAME}</title>
-  <link rel="stylesheet" href="[https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css](https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css)">
-  <script src="[https://cdn.jsdelivr.net/npm/marked/marked.min.js](https://cdn.jsdelivr.net/npm/marked/marked.min.js)"></script>
-  <script src="[https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js](https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js)"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
   <style>
     * {{ box-sizing: border-box; }}
     html, body {{ height: 100dvh; margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; }}
@@ -703,7 +695,7 @@ def ui():
           if (!window.speechSynthesis.speaking) {{ clearInterval(speakTimer); return; }}
           window.speechSynthesis.resume();
         }}, 4000);
-      }}, 80);
+      }}, 60);
     }}
     function getExtFromDataUrl(src) {{
       const m = /^data:image\\/([a-zA-Z0-9+.-]+);base64,/.exec(String(src || ''));
@@ -772,7 +764,7 @@ def ui():
           const data = await res.json();
           if (!res.ok) throw new Error(data.detail || 'Edit failed');
           await openConv(currentConv);
-          await loadConvs();
+          loadConvs();
         }} catch (err) {{
           alert('Edit error: ' + err);
           renderUserBubble(el, msgObj);
@@ -783,7 +775,7 @@ def ui():
       el.appendChild(foot);
       ta.focus();
     }}
-    function compressDataUrl(dataUrl, maxW = 768, quality = 0.65) {{
+    function compressDataUrl(dataUrl, maxW = 512, quality = 0.55) {{
       return new Promise(resolve => {{
         const img = new Image();
         img.onload = () => {{
@@ -847,21 +839,19 @@ def ui():
       renderUserBubble(u, {{content: text || '[Image]', image_data: img}});
       box.appendChild(u);
       const loader = document.createElement('div'); loader.className = 'msg ai'; loader.textContent = 'Thinking...'; box.appendChild(loader);
+      box.scrollTop = box.scrollHeight;
       try {{
         let res = await postChatPayload({{conv_id: currentConv, message: text, image_data: img}});
         if (res.status === 404 && currentConv) {{ currentConv = null; res = await postChatPayload({{conv_id: null, message: text, image_data: img}}); }}
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
         currentConv = data.conv_id || currentConv;
-        if (currentConv) {{
-          await openConv(currentConv);
-        }} else {{
-          loader.innerHTML = renderAiHtml(data.reply || 'Done', data.provider, data.generated_image || null);
-        }}
+        loader.innerHTML = renderAiHtml(data.reply || 'Done', data.provider, data.generated_image || null);
+        loadConvs();
       }} catch (err) {{
         const msg = String(err || '');
         loader.textContent = msg.includes('Failed to fetch') ? 'Server waking up. 10-20s kazhinju വീണ്ടും അയക്കുക.' : 'Error: ' + msg;
-      }} finally {{ inp.disabled = false; sendBtn.disabled = false; inp.focus(); box.scrollTop = box.scrollHeight; loadConvs(); }}
+      }} finally {{ inp.disabled = false; sendBtn.disabled = false; inp.focus(); box.scrollTop = box.scrollHeight; }}
     }}
     loadConvs();
   </script>
@@ -874,7 +864,7 @@ def ui():
 def list_convs():
     cleanup_old_chats()
     conn = db()
-    rows = conn.execute("SELECT id, title FROM convs ORDER BY created_at DESC").fetchall()
+    rows = conn.execute("SELECT id, title FROM convs ORDER BY created_at DESC LIMIT 40").fetchall()
     conn.close()
     return [{"id": _row_val(r, "id"), "title": _row_val(r, "title")} for r in rows]
 
