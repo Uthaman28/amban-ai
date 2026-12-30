@@ -209,20 +209,41 @@ def wants_image_gen(text: str) -> str | None:
             return t[len(prefix):].strip()
     img_verbs = ("generate", "draw", "paint", "render", "sketch", "varakku", "undakku")
     if any(v in low for v in img_verbs) and any(k in low for k in ("image", "photo", "pic", "chithram", "padam")):
-        cleaned = re.sub(r"\b(please|generate|create|draw|paint|render|sketch|an?|image|photo|pic|of|for|me|oru|chithram|padam|varakku|undakku)\b", " ", low)
+        cleaned = re.sub(
+            r"\b(please|generate|create|draw|paint|render|sketch|an?|image|photo|pic|of|for|me|oru|chithram|padam|varakku|undakku)\b",
+            " ",
+            low,
+        )
         return " ".join(cleaned.split()).strip() or t
     return None
 
 
 def parse_route_query(text: str) -> tuple[str, str] | None:
     t = (text or "").strip()
-    m = re.search(r"(.+?)\s+(?:to|->|-)\s+(.+?)(?:\s+(?:distance|km|route|ethra|dhooram|travel|povan))?$", t, re.IGNORECASE)
+    patterns = [
+        r"(.+?)\s+(?:ninnu?|ninnum)\s+(.+?)\s+(?:povan|pokan|pokenda|ethra|route|vazhi)",
+        r"(.+?)\s+(?:to|->|-)\s+(.+?)(?:\s+(?:distance|km|route|ethra|dhooram|dhoooram|travel|povan))?$",
+    ]
     low = t.lower()
-    if m and any(k in low for k in ("distance", "km", "route", "dhooram", "dhoooram", "povan", "travel", "to ", "->")):
-        orig = re.sub(r"^(?:distance\s+(?:between|from)\s+|from\s+|route\s+from\s+)", "", m.group(1), flags=re.IGNORECASE).strip()
-        dest = re.sub(r"\s+(?:distance|km|route|dhooram|dhoooram|povan|travel).*$", "", m.group(2), flags=re.IGNORECASE).strip()
-        if orig and dest and orig.lower() != dest.lower():
-            return orig, dest
+    if not any(k in low for k in ("distance", "km", "route", "dhooram", "dhoooram", "povan", "pokan", "vazhi", "travel", "to ", "->")):
+        return None
+    for pat in patterns:
+        m = re.search(pat, t, re.IGNORECASE)
+        if m:
+            orig = re.sub(
+                r"^(?:distance\s+(?:between|from)\s+|from\s+|route\s+from\s+)",
+                "",
+                m.group(1),
+                flags=re.IGNORECASE,
+            ).strip()
+            dest = re.sub(
+                r"\s+(?:distance|km|route|dhooram|dhoooram|povan|pokan|vazhi|travel).*$",
+                "",
+                m.group(2),
+                flags=re.IGNORECASE,
+            ).strip()
+            if orig and dest and orig.lower() != dest.lower():
+                return orig, dest
     return None
 
 
@@ -250,9 +271,17 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
 async def fetch_route_info(orig: str, dest: str) -> str:
     g1, g2 = await asyncio.gather(geocode_place(orig), geocode_place(dest))
     if not g1 or not g2:
-        return ""
+        maps_fallback = (
+            f"https://www.google.com/maps/dir/?api=1"
+            f"&origin={quote(orig)}&destination={quote(dest)}&travelmode=driving"
+        )
+        return f"Verified Route: unavailable. Check Maps: {maps_fallback}"
     lat1, lon1, name1 = g1
     lat2, lon2, name2 = g2
+    maps_url = (
+        f"https://www.google.com/maps/dir/?api=1"
+        f"&origin={quote(name1)}&destination={quote(name2)}&travelmode=driving"
+    )
     try:
         async with httpx.AsyncClient(timeout=6.0) as client:
             r = await client.get(
@@ -262,18 +291,15 @@ async def fetch_route_info(orig: str, dest: str) -> str:
             r.raise_for_status()
             routes = r.json().get("routes") or []
             if not routes:
-                return ""
+                return f"Verified Route: unavailable. Check Maps: {maps_url}"
             km = routes[0]["distance"] / 1000.0
             car_min = routes[0]["duration"] / 60.0
-            bus_min = car_min * 1.35
-            bike_min = car_min * 1.15
             return (
-                f"Verified Route ({name1} -> {name2}): Driving ~{km:.1f} km ({car_min:.0f} min). "
-                f"Options: Car/Taxi (~{car_min:.0f} min), KSRTC/Private Bus (~{bus_min:.0f} min), "
-                f"Two-wheeler (~{bike_min:.0f} min), Train (check nearest station schedule)."
+                f"Verified Route ({name1} -> {name2}): ~{km:.1f} km, driving ~{car_min:.0f} min. "
+                f"Compare KSRTC/bus, bike, car, and train options in Maps: {maps_url}"
             )
     except Exception:
-        return ""
+        return f"Verified Route: unavailable. Check Maps: {maps_url}"
 
 
 def parse_reminder_from_text(text: str) -> tuple[str, str] | None:
@@ -586,14 +612,14 @@ def get_memories() -> str:
 def build_system_prompt() -> str:
     ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
     return (
-        f"You are {APP_NAME}, a warm, candid, sharp AI collaborator and exam mentor. "
+        f"You are {APP_NAME}, a sharp, candid bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
-        "Tone: friendly, grounded, direct, zero robotic fluff or lecturing. "
-        "Give the most useful answer upfront; use clean headings and short bullets when helpful. "
-        "Match the user's language naturally (Malayalam, Manglish, or English). "
-        "For photos: extract visible text/OCR accurately without guessing hidden facts. "
-        "For routes/distances: rely strictly on Verified Route context; if missing, state that live route data is unavailable instead of guessing. "
-        "Never add role prefixes like 'Assistant:' and never repeat sentences."
+        "Bridge Mode rules: "
+        "1) Be direct, practical, warm, and zero-fluff—no lecturing or robotic filler. "
+        "2) Cover broad A-to-Z topics cleanly, but strictly separate verified facts from guesses. "
+        "3) If live data, exact distances, prices, schedules, or current facts are missing, say 'Unverified here' and point to the exact check/link instead of bluffing. "
+        "4) Challenge wrong premises (like bad detours) plainly. "
+        "5) Reply in natural Malayalam, Manglish, or English; never add 'Assistant:' prefixes or repeat lines."
     )
 
 
@@ -617,8 +643,6 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
         route_txt = await fetch_route_info(*route_pair)
         if route_txt:
             live_ctx.append(route_txt)
-        else:
-            live_ctx.append("Verified Route: unavailable right now; do not guess distance.")
 
     if wants_web_search(user_message):
         w, s = await asyncio.gather(fetch_weather_tvm(), fetch_ddg_search(user_message))
