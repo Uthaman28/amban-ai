@@ -34,6 +34,8 @@ USE_PG = bool(DATABASE_URL and psycopg is not None)
 DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "bridgechat.db")))
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "2"))
 HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
+HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell").strip()
+POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 APP_NAME = "AMBAN.AI"
 app = FastAPI()
 
@@ -223,31 +225,37 @@ async def pick_gemini_model(key: str) -> str:
     global CACHED_GEMINI_MODEL
     forced = os.getenv("GEMINI_MODEL", "").strip()
     if forced:
-        CACHED_GEMINI_MODEL = forced
-        return forced
+        CACHED_GEMINI_MODEL = forced.removeprefix("models/")
+        return CACHED_GEMINI_MODEL
     if CACHED_GEMINI_MODEL:
         return CACHED_GEMINI_MODEL
     async with httpx.AsyncClient(timeout=12) as client:
         r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
         r.raise_for_status()
         models = r.json().get("models", [])
-        for pref in ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"):
-            for m in models:
-                name = m.get("name", "").removeprefix("models/")
-                methods = m.get("supportedGenerationMethods", [])
-                if name == pref and "generateContent" in methods:
-                    CACHED_GEMINI_MODEL = name
-                    return name
+        candidates = []
         for m in models:
             name = m.get("name", "").removeprefix("models/")
             methods = m.get("supportedGenerationMethods", [])
-            if "generateContent" in methods and "flash" in name:
+            if name and "generateContent" in methods:
+                candidates.append(name)
+        for pref in (
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-flash-latest",
+            "gemini-1.5-flash",
+            "gemini-2.5-flash",
+        ):
+            if pref in candidates:
+                CACHED_GEMINI_MODEL = pref
+                return pref
+        for name in candidates:
+            if "flash" in name:
                 CACHED_GEMINI_MODEL = name
                 return name
-        for m in models:
-            if "generateContent" in m.get("supportedGenerationMethods", []):
-                CACHED_GEMINI_MODEL = m["name"].removeprefix("models/")
-                return CACHED_GEMINI_MODEL
+        if candidates:
+            CACHED_GEMINI_MODEL = candidates[0]
+            return candidates[0]
     raise RuntimeError("No Gemini model found")
 
 
@@ -266,21 +274,21 @@ async def pick_groq_model(key: str) -> str:
         )
         r.raise_for_status()
         data = r.json().get("data", [])
-        ids = [m.get("id", "") for m in data]
+        ids = [m.get("id", "") for m in data if m.get("id")]
         skip = ("orpheus", "whisper", "playai", "guard", "tts", "safeguard", "audio", "arabic")
         for pref in (
             "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
             "llama-4-scout-17b-16e-instruct",
             "qwen/qwen3-32b",
             "gemma2-9b-it",
+            "llama-3.1-8b-instant",
         ):
             if pref in ids:
                 CACHED_GROQ_MODEL = pref
                 return pref
         for mid in ids:
             low = mid.lower()
-            if mid and not any(s in low for s in skip):
+            if not any(s in low for s in skip):
                 CACHED_GROQ_MODEL = mid
                 return mid
     raise RuntimeError("No Groq chat model found")
@@ -315,8 +323,8 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
             r.raise_for_status()
             reply = r.json()["choices"][0]["message"]["content"]
             if (looks_arabic_heavy(reply) or looks_repeat_loop(reply)) and attempt == 0 and not os.getenv("GROQ_MODEL"):
-                CACHED_GROQ_MODEL = "llama-3.1-8b-instant"
-                model = "llama-3.1-8b-instant"
+                CACHED_GROQ_MODEL = None
+                model = await pick_groq_model(key)
                 continue
             return reply
     raise RuntimeError("Groq retry exhausted")
@@ -390,14 +398,25 @@ async def generate_hf_image(prompt: str) -> tuple[str, str]:
     if not HF_TOKEN:
         raise RuntimeError("Missing HF_TOKEN")
     clean = " ".join((prompt or "").split())[:500]
-    url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+    urls = [
+        f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}",
+        f"https://api-inference.huggingface.co/models/{HF_IMAGE_MODEL}",
+    ]
     headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
+    last_err = None
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
-        r = await client.post(url, headers=headers, json={"inputs": clean})
-        r.raise_for_status()
-        ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
-        b64 = base64.b64encode(r.content).decode("ascii")
-        return f"data:{ctype};base64,{b64}", "hf-flux-schnell"
+        for url in urls:
+            try:
+                r = await client.post(url, headers=headers, json={"inputs": clean})
+                r.raise_for_status()
+                ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
+                if not ctype.startswith("image/"):
+                    raise RuntimeError(f"Non-image response: {ctype}")
+                b64 = base64.b64encode(r.content).decode("ascii")
+                return f"data:{ctype};base64,{b64}", "hf-flux"
+            except Exception as e:
+                last_err = e
+    raise RuntimeError(str(last_err))
 
 
 async def generate_free_image(prompt: str) -> tuple[str, str]:
@@ -410,13 +429,16 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
 
     clean = " ".join((prompt or "").split())[:300]
     url = f"https://image.pollinations.ai/prompt/{quote(clean)}?width=768&height=768&nologo=true"
+    headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True) as client:
-            r = await client.get(url)
+            r = await client.get(url, headers=headers)
             r.raise_for_status()
             ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
+            if not ctype.startswith("image/"):
+                raise RuntimeError(f"Non-image response: {ctype}")
             b64 = base64.b64encode(r.content).decode("ascii")
-            return f"data:{ctype};base64,{b64}", "pollinations-free"
+            return f"data:{ctype};base64,{b64}", "pollinations"
     except Exception as e:
         errors.append(f"pollinations: {type(e).__name__}: {e}")
     raise RuntimeError(" | ".join(errors))
@@ -501,8 +523,9 @@ def ui():
     .user {{ background: #2563eb; margin-left: auto; white-space: pre-wrap; }}
     .ai {{ background: #222; border: 1px solid #333; }}
     .msg img {{ max-width: 100%; max-height: 320px; border-radius: 8px; display: block; margin: 8px 0; }}
-    .ai-footer {{ margin-top: 8px; display: flex; align-items: center; gap: 10px; font-size: 11px; color: #9ca3af; }}
-    .speak-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; }}
+    .ai-footer {{ margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: #9ca3af; }}
+    .speak-btn, .dl-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }}
+    .dl-btn {{ background: #10b981; color: #000; border: none; font-weight: 700; }}
     .conv-row {{ display: flex; align-items: center; gap: 6px; margin-top: 6px; background: #242424; border-radius: 8px; padding: 7px 8px; }}
     .conv-title {{ flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }}
     .del-btn {{ background: transparent; color: #f87171; border: 1px solid #522; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; }}
@@ -553,7 +576,7 @@ def ui():
     </main>
   </div>
   <script>
-    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false;
+    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false, speakTimer = null;
     const REFRESH_MS = 48 * 60 * 60 * 1000;
     const nowTs = Date.now();
     const lastVisit = Number(localStorage.getItem('amban_last_visit') || 0);
@@ -561,6 +584,11 @@ def ui():
       currentConv = null;
     }}
     localStorage.setItem('amban_last_visit', String(nowTs));
+
+    if ('speechSynthesis' in window) {{
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+    }}
 
     function openSidebar() {{ document.getElementById('sidebar').classList.add('open'); document.getElementById('backdrop').classList.add('open'); updateNewChatVisibility(); }}
     function closeSidebar() {{ document.getElementById('sidebar').classList.remove('open'); document.getElementById('backdrop').classList.remove('open'); }}
@@ -570,19 +598,51 @@ def ui():
       btn.style.display = (currentConv || hasMsgsInCurrent || hasSaved) ? 'block' : 'none';
     }}
     function escapeHtml(s) {{ return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+    function toPlainSpeechText(text) {{
+      return String(text || '')
+        .replace(/```[\\s\\S]*?```/g, ' code block ')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/[*_#>-]+/g, ' ')
+        .replace(/\\s+/g, ' ')
+        .trim()
+        .slice(0, 600);
+    }}
     function speakText(text) {{
-      if (!('speechSynthesis' in window)) return;
+      if (!('speechSynthesis' in window)) {{
+        alert('ഈ ബ്രൗസറിൽ Speech synthesis സപ്പോർട്ട് ഇല്ല.');
+        return;
+      }}
+      const clean = toPlainSpeechText(text);
+      if (!clean) return;
       window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = /[\\u0D00-\\u0D7F]/.test(text) ? 'ml-IN' : 'en-US';
+      clearInterval(speakTimer);
+      const u = new SpeechSynthesisUtterance(clean);
+      const voices = window.speechSynthesis.getVoices() || [];
+      const hasMl = /[\\u0D00-\\u0D7F]/.test(clean);
+      const chosen = voices.find(v => hasMl ? v.lang.toLowerCase().startsWith('ml') : v.lang.toLowerCase().startsWith('en'));
+      if (chosen) u.voice = chosen;
+      u.lang = hasMl ? 'ml-IN' : 'en-US';
+      u.rate = 1.0;
+      u.onerror = () => {{ clearInterval(speakTimer); }};
+      u.onend = () => {{ clearInterval(speakTimer); }};
       window.speechSynthesis.speak(u);
+      speakTimer = setInterval(() => {{
+        if (!window.speechSynthesis.speaking) {{ clearInterval(speakTimer); return; }}
+        window.speechSynthesis.resume();
+      }}, 4000);
+    }}
+    function getExtFromDataUrl(src) {{
+      const m = /^data:image\\/([a-zA-Z0-9+.-]+);base64,/.exec(String(src || ''));
+      if (!m) return 'png';
+      return m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
     }}
     function renderAiHtml(content, provider, imgSrc) {{
       const raw = String(content || '');
       const html = (typeof marked !== 'undefined') ? marked.parse(raw) : `<pre>${{escapeHtml(raw)}}</pre>`;
       const imgHtml = imgSrc ? `<img src="${{imgSrc}}" alt="generated" />` : '';
+      const dlHtml = imgSrc ? `<a class="dl-btn" href="${{imgSrc}}" download="amban-ai.${{getExtFromDataUrl(imgSrc)}}">⬇ Download</a>` : '';
       const prov = provider ? `<span>[${{escapeHtml(provider)}}]</span>` : '';
-      return `${{html}}${{imgHtml}}<div class="ai-footer">${{prov}}<button class="speak-btn" type="button" onclick="speakText(${{JSON.stringify(raw)}})">🔊 Speak</button></div>`;
+      return `${{html}}${{imgHtml}}<div class="ai-footer">${{prov}}${{dlHtml}}<button class="speak-btn" type="button" onclick="speakText(${{JSON.stringify(raw)}})">🔊 Speak</button></div>`;
     }}
     function compressDataUrl(dataUrl, maxW = 768, quality = 0.65) {{
       return new Promise(resolve => {{
