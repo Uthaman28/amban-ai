@@ -190,12 +190,33 @@ def sanitize_summary(summary: str | None) -> str:
 
 def wants_image_gen(text: str) -> str | None:
     t = (text or "").strip()
+    if not t:
+        return None
     low = t.lower()
     if low.startswith("/img "):
         return t[5:].strip()
-    for prefix in ("generate image ", "draw ", "create image ", "photo undakku ", "chithram undakku "):
+    prefixes = (
+        "generate image of ", "generate image ",
+        "create image of ", "create image ",
+        "draw a ", "draw an ", "draw ",
+        "make a photo of ", "make an image of ",
+        "photo of ", "image of ", "picture of ",
+        "photo undakku ", "chithram undakku ", "padam varakku ",
+    )
+    for prefix in prefixes:
         if low.startswith(prefix):
             return t[len(prefix):].strip()
+    # Simple natural prompts like "sunset over kerala beach" or "kerala bus in rain"
+    img_nouns = ("sunset", "sunrise", "landscape", "portrait", "wallpaper", "cyberpunk", "anime", "beach", "mountain", "bus", "car", "temple", "cat", "dog", "logo", "illustration")
+    img_verbs = ("generate", "draw", "paint", "render", "sketch", "varakku", "undakku")
+    if any(v in low for v in img_verbs) and ("image" in low or "photo" in low or "pic" in low or "chithram" in low or "padam" in low):
+        cleaned = re.sub(r"\b(please|generate|create|draw|paint|render|sketch|an?|image|photo|pic|of|for|me|oru|chithram|padam|varakku|undakku)\b", " ", low)
+        cleaned = " ".join(cleaned.split()).strip()
+        return cleaned or t
+    if len(t.split()) <= 8 and any(n in low for n in img_nouns) and ("?" not in t) and ("explain" not in low) and ("what" not in low):
+        # Only treat as image if user explicitly asks for visual/scene without question words
+        if any(w in low for w in ("wallpaper", "poster", "logo", "illustration", "scene", "view")):
+            return t
     return None
 
 
@@ -586,7 +607,7 @@ def ui():
     .msg img {{ max-width: 100%; max-height: 320px; border-radius: 8px; display: block; margin: 8px 0; }}
     .ai-footer, .user-footer {{ margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: #9ca3af; }}
     .user-footer {{ justify-content: flex-end; color: #dbeafe; }}
-    .speak-btn, .dl-btn, .edit-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }}
+    .speak-btn, .dl-btn, .edit-btn, .retry-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }}
     .edit-btn {{ background: rgba(0,0,0,0.28); border-color: rgba(255,255,255,0.28); color: #fff; }}
     .dl-btn {{ background: #10b981; color: #000; border: none; font-weight: 700; }}
     .edit-box {{ width: 100%; min-height: 64px; padding: 8px; border-radius: 8px; border: 1px solid #93c5fd; background: #1e3a8a; color: #fff; font: inherit; resize: vertical; }}
@@ -634,7 +655,7 @@ def ui():
         <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
         <button type="button" class="icon-btn" onclick="document.getElementById('fileInp').click()">📎</button>
         <button type="button" class="icon-btn" onclick="quickGenImage()">🎨</button>
-        <input id="inp" type="text" placeholder="Chodikku, exam prep, photo search, /img ..." />
+        <input id="inp" type="text" placeholder="Chodikku, exam prep, photo, image prompt..." />
         <button id="sendBtn" class="primary" type="submit">Send</button>
       </form>
     </main>
@@ -702,13 +723,35 @@ def ui():
       if (!m) return 'png';
       return m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
     }}
-    function renderAiHtml(content, provider, imgSrc) {{
-      const raw = String(content || '');
+    function renderAiBubble(el, msgObj) {{
+      el.className = 'msg ai';
+      const raw = String(msgObj.content || '');
+      const imgSrc = msgObj.image_data || null;
       const html = (typeof marked !== 'undefined') ? marked.parse(raw) : `<pre>${{escapeHtml(raw)}}</pre>`;
       const imgHtml = imgSrc ? `<img src="${{imgSrc}}" alt="generated" />` : '';
       const dlHtml = imgSrc ? `<a class="dl-btn" href="${{imgSrc}}" download="amban-ai.${{getExtFromDataUrl(imgSrc)}}">⬇ Download</a>` : '';
-      const prov = provider ? `<span>[${{escapeHtml(provider)}}]</span>` : '';
-      return `${{html}}${{imgHtml}}<div class="ai-footer">${{prov}}${{dlHtml}}<button class="speak-btn" type="button" onclick="speakText(${{JSON.stringify(raw)}})">🔊 Speak</button></div>`;
+      const prov = msgObj.provider ? `<span>[${{escapeHtml(msgObj.provider)}}]</span>` : '';
+      const retryHtml = (msgObj.id && currentConv) ? `<button class="retry-btn" type="button" data-role="retry">↻ Retry</button>` : '';
+      el.innerHTML = `${{html}}${{imgHtml}}<div class="ai-footer">${{prov}}${{dlHtml}}<button class="speak-btn" type="button">🔊 Speak</button>${{retryHtml}}</div>`;
+      const speakBtn = el.querySelector('.speak-btn');
+      if (speakBtn) speakBtn.onclick = () => speakText(raw);
+      const retryBtn = el.querySelector('.retry-btn');
+      if (retryBtn) {{
+        retryBtn.onclick = async () => {{
+          retryBtn.disabled = true;
+          retryBtn.textContent = 'Retrying...';
+          try {{
+            const res = await fetch(`/api/convs/${{currentConv}}/msgs/${{msgObj.id}}/retry`, {{ method: 'POST' }});
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || 'Retry failed');
+            await openConv(currentConv);
+          }} catch (err) {{
+            alert('Retry error: ' + err);
+            retryBtn.disabled = false;
+            retryBtn.textContent = '↻ Retry';
+          }}
+        }};
+      }}
     }}
     function renderUserBubble(el, msgObj) {{
       el.className = 'msg user';
@@ -797,8 +840,8 @@ def ui():
       const inp = document.getElementById('inp');
       const val = (inp.value || '').trim() || window.prompt('Ethu photo aanu undakkendathu?');
       if (!val) return;
-      inp.value = '/img ' + val;
-      sendMsg(new Event('submit'));
+      inp.value = val;
+      sendMsg(new Event('submit'), true);
     }}
     async function loadConvs() {{
       const res = await fetch('/api/convs'); const data = await res.json();
@@ -821,18 +864,22 @@ def ui():
       msgs.forEach(m => {{
         const d = document.createElement('div');
         if (m.role === 'user') {{ renderUserBubble(d, m); }}
-        else {{ d.className = 'msg ai'; d.innerHTML = renderAiHtml(m.content, m.provider, m.image_data || null); }}
+        else {{ renderAiBubble(d, m); }}
         box.appendChild(d);
       }});
       box.scrollTop = box.scrollHeight; updateNewChatVisibility();
     }}
     function newChat() {{ currentConv = null; hasMsgsInCurrent = false; document.getElementById('msgs').innerHTML = ''; updateNewChatVisibility(); closeSidebar(); }}
     async function postChatPayload(payload) {{ return fetch('/api/chat', {{ method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(payload) }}); }}
-    async function sendMsg(e) {{
+    async function sendMsg(e, forceImg = false) {{
       e.preventDefault();
       const inp = document.getElementById('inp'), sendBtn = document.getElementById('sendBtn');
-      const text = inp.value.trim(), img = pendingImage;
+      let text = inp.value.trim();
+      const img = pendingImage;
       if (!text && !img) return;
+      if (forceImg && !img && !text.toLowerCase().startsWith('/img ')) {{
+        text = '/img ' + text;
+      }}
       inp.value = ''; clearImage(); inp.disabled = true; sendBtn.disabled = true; hasMsgsInCurrent = true; updateNewChatVisibility();
       const box = document.getElementById('msgs');
       const u = document.createElement('div');
@@ -846,7 +893,11 @@ def ui():
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
         currentConv = data.conv_id || currentConv;
-        loader.innerHTML = renderAiHtml(data.reply || 'Done', data.provider, data.generated_image || null);
+        if (currentConv) {{
+          await openConv(currentConv);
+        }} else {{
+          renderAiBubble(loader, {{id: data.assistant_msg_id, content: data.reply || 'Done', provider: data.provider, image_data: data.generated_image || null}});
+        }}
         loadConvs();
       }} catch (err) {{
         const msg = String(err || '');
@@ -899,6 +950,59 @@ def get_msgs(conv_id: str):
     ]
 
 
+@app.post("/api/convs/{conv_id}/msgs/{msg_id}/retry")
+async def retry_msg(conv_id: str, msg_id: str):
+    conn = db()
+    ai_row = conn.execute(
+        "SELECT id, role, image_data, created_at FROM msgs WHERE id = ? AND conv_id = ?",
+        (msg_id, conv_id),
+    ).fetchone()
+    if not ai_row or _row_val(ai_row, "role") != "assistant":
+        conn.close()
+        raise HTTPException(404, "Assistant message not found")
+
+    ai_ts = _row_val(ai_row, "created_at")
+    prev_user = conn.execute(
+        "SELECT content, image_data FROM msgs WHERE conv_id = ? AND role = 'user' AND created_at <= ? ORDER BY created_at DESC LIMIT 1",
+        (conv_id, ai_ts),
+    ).fetchone()
+    user_text = _row_val(prev_user, "content", "") if prev_user else ""
+    user_img = (_row_val(prev_user, "image_data") if prev_user else None) or None
+
+    img_prompt = wants_image_gen(user_text) if not user_img else None
+    if img_prompt or (_row_val(ai_row, "image_data") and not user_img):
+        prompt_to_use = img_prompt or user_text or "kerala sunset"
+        try:
+            gen_img, provider = await generate_free_image(prompt_to_use)
+            reply = f"Generated: **{prompt_to_use}**"
+            conn.execute(
+                "UPDATE msgs SET content = ?, provider = ?, image_data = ? WHERE id = ?",
+                (reply, provider, gen_img, msg_id),
+            )
+            conn.commit()
+            conn.close()
+            return {"ok": True, "reply": reply, "provider": provider, "generated_image": gen_img}
+        except Exception as e:
+            conn.commit()
+            conn.close()
+            raise HTTPException(502, f"Retry image failed: {e}")
+
+    try:
+        reply, provider = await run_chat_turn(conn, conv_id, user_text, user_img)
+    except Exception as e:
+        conn.commit()
+        conn.close()
+        raise HTTPException(502, str(e))
+
+    conn.execute(
+        "UPDATE msgs SET content = ?, provider = ?, image_data = NULL WHERE id = ?",
+        (reply, provider, msg_id),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "reply": reply, "provider": provider}
+
+
 @app.put("/api/convs/{conv_id}/msgs/{msg_id}")
 async def edit_msg(conv_id: str, msg_id: str, req: EditMsgIn):
     new_text = (req.message or "").strip()
@@ -931,13 +1035,14 @@ async def edit_msg(conv_id: str, msg_id: str, req: EditMsgIn):
         try:
             gen_img, provider = await generate_free_image(img_prompt)
             reply = f"Generated: **{img_prompt}**"
+            ai_id = str(uuid.uuid4())
             conn.execute(
                 "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
-                (str(uuid.uuid4()), conv_id, reply, provider, gen_img, datetime.now(timezone.utc).isoformat()),
+                (ai_id, conv_id, reply, provider, gen_img, datetime.now(timezone.utc).isoformat()),
             )
             conn.commit()
             conn.close()
-            return {"ok": True, "conv_id": conv_id, "reply": reply, "provider": provider, "generated_image": gen_img}
+            return {"ok": True, "conv_id": conv_id, "assistant_msg_id": ai_id, "reply": reply, "provider": provider, "generated_image": gen_img}
         except Exception as e:
             conn.commit()
             conn.close()
@@ -950,13 +1055,14 @@ async def edit_msg(conv_id: str, msg_id: str, req: EditMsgIn):
         conn.close()
         raise HTTPException(502, str(e))
 
+    ai_id = str(uuid.uuid4())
     conn.execute(
         "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, NULL, ?)",
-        (str(uuid.uuid4()), conv_id, reply, provider, datetime.now(timezone.utc).isoformat()),
+        (ai_id, conv_id, reply, provider, datetime.now(timezone.utc).isoformat()),
     )
     conn.commit()
     conn.close()
-    return {"ok": True, "conv_id": conv_id, "reply": reply, "provider": provider}
+    return {"ok": True, "conv_id": conv_id, "assistant_msg_id": ai_id, "reply": reply, "provider": provider}
 
 
 @app.post("/api/chat")
@@ -973,9 +1079,10 @@ async def chat(req: ChatIn):
         "INSERT INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?) ON CONFLICT (id) DO NOTHING" if conn.is_pg else "INSERT OR IGNORE INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?)",
         (conv_id, title, now),
     )
+    user_id = str(uuid.uuid4())
     conn.execute(
         "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'user', ?, NULL, ?, ?)",
-        (str(uuid.uuid4()), conv_id, req.message, req.image_data, now),
+        (user_id, conv_id, req.message, req.image_data, now),
     )
 
     img_prompt = wants_image_gen(req.message) if not req.image_data else None
@@ -983,13 +1090,14 @@ async def chat(req: ChatIn):
         try:
             gen_img, provider = await generate_free_image(img_prompt)
             reply = f"Generated: **{img_prompt}**"
+            ai_id = str(uuid.uuid4())
             conn.execute(
                 "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
-                (str(uuid.uuid4()), conv_id, reply, provider, gen_img, datetime.now(timezone.utc).isoformat()),
+                (ai_id, conv_id, reply, provider, gen_img, datetime.now(timezone.utc).isoformat()),
             )
             conn.commit()
             conn.close()
-            return {"conv_id": conv_id, "reply": reply, "provider": provider, "generated_image": gen_img}
+            return {"conv_id": conv_id, "user_msg_id": user_id, "assistant_msg_id": ai_id, "reply": reply, "provider": provider, "generated_image": gen_img}
         except Exception as e:
             conn.commit()
             conn.close()
@@ -1003,13 +1111,14 @@ async def chat(req: ChatIn):
         conn.close()
         raise HTTPException(502, str(e))
 
+    ai_id = str(uuid.uuid4())
     conn.execute(
         "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, NULL, ?)",
-        (str(uuid.uuid4()), conv_id, reply, provider, datetime.now(timezone.utc).isoformat()),
+        (ai_id, conv_id, reply, provider, datetime.now(timezone.utc).isoformat()),
     )
     conn.commit()
     conn.close()
-    return {"conv_id": conv_id, "reply": reply, "provider": provider}
+    return {"conv_id": conv_id, "user_msg_id": user_id, "assistant_msg_id": ai_id, "reply": reply, "provider": provider}
 
 
 if __name__ == "__main__":
