@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 import httpx
 
@@ -823,6 +823,66 @@ def healthz():
     }
 
 
+@app.get("/manifest.json")
+def manifest_json():
+    icon_svg = quote(
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+        '<rect width="64" height="64" rx="16" fill="#0b0f17"/>'
+        '<line x1="32" y1="8" x2="32" y2="18" stroke="#10b981" stroke-width="4" stroke-linecap="round"/>'
+        '<circle cx="32" cy="8" r="4" fill="#34d399"/>'
+        '<rect x="14" y="18" width="36" height="30" rx="10" fill="#1e293b" stroke="#10b981" stroke-width="3.5"/>'
+        '<circle cx="25" cy="33" r="4" fill="#34d399"/>'
+        '<circle cx="39" cy="33" r="4" fill="#34d399"/>'
+        '<path d="M25 41C28 44 36 44 39 41" stroke="#94a3b8" stroke-width="3" stroke-linecap="round" fill="none"/>'
+        '</svg>'
+    )
+    return {
+        "name": APP_NAME,
+        "short_name": APP_NAME,
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0b0f17",
+        "theme_color": "#0b0f17",
+        "icons": [
+            {
+                "src": f"data:image/svg+xml,{icon_svg}",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable",
+            }
+        ],
+    }
+
+
+@app.get("/sw.js")
+def service_worker():
+    js = """
+const CACHE = 'amban-shell-v1';
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(['/']).catch(() => {})));
+  self.skipWaiting();
+});
+self.addEventListener('activate', (e) => {
+  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))));
+  self.clients.claim();
+});
+self.addEventListener('fetch', (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== 'GET' || url.pathname.startsWith('/api/')) return;
+  if (url.pathname === '/') {
+    e.respondWith(
+      fetch(e.request).then((res) => {
+        const clone = res.clone();
+        caches.open(CACHE).then((c) => c.put('/', clone)).catch(() => {});
+        return res;
+      }).catch(() => caches.match('/'))
+    );
+  }
+});
+"""
+    return Response(content=js.strip(), media_type="application/javascript")
+
+
 @app.get("/api/tasks")
 def list_tasks():
     conn = db()
@@ -868,6 +928,10 @@ def ui():
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f17">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/manifest.json">
   <title>{APP_NAME}</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
@@ -900,6 +964,9 @@ def ui():
     main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100dvh; }}
     .topbar {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid var(--border); background: rgba(11, 15, 23, 0.78); backdrop-filter: blur(12px); }}
     .topbar-left {{ display: flex; align-items: center; gap: 10px; }}
+    .topbar-right {{ display: flex; align-items: center; gap: 8px; }}
+    .mini-btn {{ background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer; }}
+    .mini-btn.install {{ background: rgba(16,185,129,0.18); border-color: rgba(16,185,129,0.45); color: #a7f3d0; font-weight: 700; }}
     .bot-wrap {{ display: inline-flex; align-items: center; gap: 9px; }}
     .bot-svg {{ width: 26px; height: 26px; flex-shrink: 0; animation: botFloat 2.6s ease-in-out infinite; }}
     .bot-eye {{ transform-box: fill-box; transform-origin: center; animation: botBlink 4.2s infinite; }}
@@ -964,6 +1031,7 @@ def ui():
       aside.open {{ transform: translateX(0); }}
       #backdrop.open {{ display: block; }}
       .close-side {{ display: inline-block; }}
+      .mode-pill {{ display: none; }}
     }}
   </style>
 </head>
@@ -1000,7 +1068,11 @@ def ui():
             <span style="font-weight:700;">{APP_NAME}</span>
           </div>
         </div>
-        <div class="mode-pill">Bridge Mode • Fast</div>
+        <div class="topbar-right">
+          <div class="mode-pill">Bridge Mode • PWA</div>
+          <button id="installBtn" class="mini-btn install" type="button" onclick="installApp()" style="display:none;">Install</button>
+          <button class="mini-btn" type="button" onclick="copyAppLink()" title="Copy app link">🔗</button>
+        </div>
       </div>
       <div id="msgs"></div>
       <div id="previewBar">
@@ -1019,13 +1091,43 @@ def ui():
     </main>
   </div>
   <script>
-    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false, speakTimer = null, lastAttempt = null, recog = null, isListening = false;
+    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false, speakTimer = null, lastAttempt = null, recog = null, isListening = false, deferredInstall = null;
     const triggeredTasks = new Set();
     const REFRESH_MS = 48 * 60 * 60 * 1000;
     const nowTs = Date.now();
     const lastVisit = Number(localStorage.getItem('amban_last_visit') || 0);
     if (lastVisit && (nowTs - lastVisit) >= REFRESH_MS) {{ currentConv = null; }}
     localStorage.setItem('amban_last_visit', String(nowTs));
+
+    window.addEventListener('beforeinstallprompt', (e) => {{
+      e.preventDefault();
+      deferredInstall = e;
+      const btn = document.getElementById('installBtn');
+      if (btn) btn.style.display = 'inline-block';
+    }});
+    async function installApp() {{
+      if (deferredInstall) {{
+        deferredInstall.prompt();
+        await deferredInstall.userChoice.catch(() => {{}});
+        deferredInstall = null;
+        document.getElementById('installBtn').style.display = 'none';
+        return;
+      }}
+      alert('Chrome/Edge: Menu → Install app / Add to Home screen. iPhone Safari: Share → Add to Home Screen.');
+    }}
+    async function copyAppLink() {{
+      const url = window.location.origin + '/';
+      try {{
+        await navigator.clipboard.writeText(url);
+        alert('Link copied: ' + url);
+      }} catch (_) {{
+        window.prompt('Copy link:', url);
+      }}
+    }}
+
+    if ('serviceWorker' in navigator) {{
+      navigator.serviceWorker.register('/sw.js').catch(() => {{}});
+    }}
 
     if ('speechSynthesis' in window) {{
       window.speechSynthesis.getVoices();
