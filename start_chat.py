@@ -91,14 +91,10 @@ def _row_val(row, key: str, default=""):
 
 def init_db():
     conn = db()
-    if conn.is_pg:
-        conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
-    else:
-        conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
-        conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT, due_at TEXT, done INTEGER DEFAULT 0, created_at TEXT)")
     conn.commit()
     conn.close()
 
@@ -133,6 +129,11 @@ class EditMsgIn(BaseModel):
 
 class ImgIn(BaseModel):
     prompt: str
+
+
+class TaskIn(BaseModel):
+    title: str
+    due_at: str = ""
 
 
 def parse_data_url(data_url: str | None):
@@ -206,18 +207,99 @@ def wants_image_gen(text: str) -> str | None:
     for prefix in prefixes:
         if low.startswith(prefix):
             return t[len(prefix):].strip()
-    # Simple natural prompts like "sunset over kerala beach" or "kerala bus in rain"
-    img_nouns = ("sunset", "sunrise", "landscape", "portrait", "wallpaper", "cyberpunk", "anime", "beach", "mountain", "bus", "car", "temple", "cat", "dog", "logo", "illustration")
     img_verbs = ("generate", "draw", "paint", "render", "sketch", "varakku", "undakku")
-    if any(v in low for v in img_verbs) and ("image" in low or "photo" in low or "pic" in low or "chithram" in low or "padam" in low):
+    if any(v in low for v in img_verbs) and any(k in low for k in ("image", "photo", "pic", "chithram", "padam")):
         cleaned = re.sub(r"\b(please|generate|create|draw|paint|render|sketch|an?|image|photo|pic|of|for|me|oru|chithram|padam|varakku|undakku)\b", " ", low)
-        cleaned = " ".join(cleaned.split()).strip()
-        return cleaned or t
-    if len(t.split()) <= 8 and any(n in low for n in img_nouns) and ("?" not in t) and ("explain" not in low) and ("what" not in low):
-        # Only treat as image if user explicitly asks for visual/scene without question words
-        if any(w in low for w in ("wallpaper", "poster", "logo", "illustration", "scene", "view")):
-            return t
+        return " ".join(cleaned.split()).strip() or t
     return None
+
+
+def parse_route_query(text: str) -> tuple[str, str] | None:
+    t = (text or "").strip()
+    m = re.search(r"(.+?)\s+(?:to|->|-)\s+(.+?)(?:\s+(?:distance|km|route|ethra|dhooram|travel|povan))?$", t, re.IGNORECASE)
+    low = t.lower()
+    if m and any(k in low for k in ("distance", "km", "route", "dhooram", "dhoooram", "povan", "travel", "to ", "->")):
+        orig = re.sub(r"^(?:distance\s+(?:between|from)\s+|from\s+|route\s+from\s+)", "", m.group(1), flags=re.IGNORECASE).strip()
+        dest = re.sub(r"\s+(?:distance|km|route|dhooram|dhoooram|povan|travel).*$", "", m.group(2), flags=re.IGNORECASE).strip()
+        if orig and dest and orig.lower() != dest.lower():
+            return orig, dest
+    return None
+
+
+async def geocode_place(place: str) -> tuple[float, float, str] | None:
+    q = place.strip()
+    if not q:
+        return None
+    query = q if "kerala" in q.lower() or "india" in q.lower() else f"{q}, Kerala, India"
+    try:
+        async with httpx.AsyncClient(timeout=5.0, headers={"User-Agent": "AMBAN-AI/1.0"}) as client:
+            r = await client.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": query, "format": "json", "limit": 1},
+            )
+            r.raise_for_status()
+            arr = r.json() or []
+            if not arr:
+                return None
+            item = arr[0]
+            return float(item["lat"]), float(item["lon"]), item.get("display_name", q).split(",")[0]
+    except Exception:
+        return None
+
+
+async def fetch_route_info(orig: str, dest: str) -> str:
+    g1, g2 = await asyncio.gather(geocode_place(orig), geocode_place(dest))
+    if not g1 or not g2:
+        return ""
+    lat1, lon1, name1 = g1
+    lat2, lon2, name2 = g2
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            r = await client.get(
+                f"https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}",
+                params={"overview": "false"},
+            )
+            r.raise_for_status()
+            routes = r.json().get("routes") or []
+            if not routes:
+                return ""
+            km = routes[0]["distance"] / 1000.0
+            car_min = routes[0]["duration"] / 60.0
+            bus_min = car_min * 1.35
+            bike_min = car_min * 1.15
+            return (
+                f"Verified Route ({name1} -> {name2}): Driving ~{km:.1f} km ({car_min:.0f} min). "
+                f"Options: Car/Taxi (~{car_min:.0f} min), KSRTC/Private Bus (~{bus_min:.0f} min), "
+                f"Two-wheeler (~{bike_min:.0f} min), Train (check nearest station schedule)."
+            )
+    except Exception:
+        return ""
+
+
+def parse_reminder_from_text(text: str) -> tuple[str, str] | None:
+    t = (text or "").strip()
+    low = t.lower()
+    if not any(k in low for k in ("alarm", "remind", "reminder", "task", "ormippik", "set a timer")):
+        return None
+    m_time = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", low)
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+    due_iso = ""
+    if m_time:
+        hr = int(m_time.group(1))
+        mn = int(m_time.group(2) or 0)
+        mer = m_time.group(3)
+        if mer == "pm" and hr != 12:
+            hr += 12
+        if mer == "am" and hr == 12:
+            hr = 0
+        target = now_ist.replace(hour=hr, minute=mn, second=0, microsecond=0)
+        if target <= now_ist:
+            target += timedelta(days=1)
+        due_iso = target.isoformat()
+    title = re.sub(r"\b(set|an?|alarm|remind\s+me(\s+to)?|reminder|task|at|for|please)\b", " ", t, flags=re.IGNORECASE)
+    title = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(am|pm)\b", " ", title, flags=re.IGNORECASE)
+    title = " ".join(title.split()).strip() or "Alarm / Reminder"
+    return title[:160], due_iso
 
 
 def wants_web_search(text: str) -> bool:
@@ -386,7 +468,7 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.45},
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(14.0, connect=4.0)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(16.0, connect=4.0)) as client:
         for attempt in range(2):
             try:
                 r = await client.post(url, json=payload)
@@ -510,7 +592,7 @@ def build_system_prompt() -> str:
         "Give the most useful answer upfront; use clean headings and short bullets when helpful. "
         "Match the user's language naturally (Malayalam, Manglish, or English). "
         "For photos: extract visible text/OCR accurately without guessing hidden facts. "
-        "For exams: step-by-step reasoning, verified formulas, clear uncertainty markers. "
+        "For routes/distances: rely strictly on Verified Route context; if missing, state that live route data is unavailable instead of guessing. "
         "Never add role prefixes like 'Assistant:' and never repeat sentences."
     )
 
@@ -530,6 +612,14 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
     mem_text = get_memories()
 
     live_ctx = []
+    route_pair = parse_route_query(user_message)
+    if route_pair:
+        route_txt = await fetch_route_info(*route_pair)
+        if route_txt:
+            live_ctx.append(route_txt)
+        else:
+            live_ctx.append("Verified Route: unavailable right now; do not guess distance.")
+
     if wants_web_search(user_message):
         w, s = await asyncio.gather(fetch_weather_tvm(), fetch_ddg_search(user_message))
         if w:
@@ -564,6 +654,48 @@ def healthz():
     }
 
 
+@app.get("/api/tasks")
+def list_tasks():
+    conn = db()
+    rows = conn.execute("SELECT id, title, due_at, done FROM tasks ORDER BY created_at DESC LIMIT 30").fetchall()
+    conn.close()
+    return [
+        {
+            "id": _row_val(r, "id"),
+            "title": _row_val(r, "title"),
+            "due_at": _row_val(r, "due_at"),
+            "done": bool(_row_val(r, "done", 0)),
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/tasks")
+def create_task(req: TaskIn):
+    title = (req.title or "").strip()
+    if not title:
+        raise HTTPException(400, "Title required")
+    tid = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    conn = db()
+    conn.execute(
+        "INSERT INTO tasks (id, title, due_at, done, created_at) VALUES (?, ?, ?, 0, ?)",
+        (tid, title[:160], (req.due_at or "").strip(), now),
+    )
+    conn.commit()
+    conn.close()
+    return {"id": tid, "title": title, "due_at": req.due_at, "done": False}
+
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str):
+    conn = db()
+    conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+    conn.commit()
+    conn.close()
+    return {"ok": True}
+
+
 @app.post("/api/generate-image")
 async def api_generate_image(req: ImgIn):
     p = (req.prompt or "").strip()
@@ -592,11 +724,13 @@ def ui():
     * {{ box-sizing: border-box; }}
     html, body {{ height: 100dvh; margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; }}
     .app {{ display: flex; height: 100dvh; width: 100%; position: relative; }}
-    aside {{ width: 265px; flex-shrink: 0; background: #1b1b1b; padding: 12px; border-right: 1px solid #333; display: flex; flex-direction: column; z-index: 30; }}
-    .side-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }}
+    aside {{ width: 275px; flex-shrink: 0; background: #1b1b1b; padding: 12px; border-right: 1px solid #333; display: flex; flex-direction: column; z-index: 30; gap: 8px; }}
+    .side-top {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; }}
     .close-side {{ display: none; background: #262626; color: #fff; border: 1px solid #444; border-radius: 6px; padding: 4px 8px; cursor: pointer; }}
-    #newChatBtn {{ display: none; width: 100%; margin-bottom: 8px; }}
+    #newChatBtn {{ display: none; width: 100%; }}
     #list {{ flex: 1; overflow-y: auto; }}
+    .task-box {{ border-top: 1px solid #333; padding-top: 8px; max-height: 180px; overflow-y: auto; }}
+    .task-row {{ display: flex; align-items: center; gap: 6px; font-size: 12px; background: #242424; padding: 6px 8px; border-radius: 7px; margin-top: 5px; }}
     main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100dvh; }}
     .topbar {{ display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #262626; background: #161616; }}
     .menu-btn {{ background: #222; color: #fff; border: 1px solid #444; border-radius: 8px; padding: 7px 10px; cursor: pointer; font-size: 14px; }}
@@ -639,6 +773,10 @@ def ui():
       </div>
       <button id="newChatBtn" class="primary" type="button" onclick="newChat()">+ New Chat</button>
       <div id="list"></div>
+      <div class="task-box">
+        <div style="font-weight:700;font-size:12px;">Alarms & Tasks</div>
+        <div id="taskList"></div>
+      </div>
     </aside>
     <main>
       <div class="topbar">
@@ -655,24 +793,38 @@ def ui():
         <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
         <button type="button" class="icon-btn" onclick="document.getElementById('fileInp').click()">📎</button>
         <button type="button" class="icon-btn" onclick="quickGenImage()">🎨</button>
-        <input id="inp" type="text" placeholder="Chodikku, exam prep, photo, image prompt..." />
+        <input id="inp" type="text" placeholder="Chodikku, photo, /img, distance, alarm..." />
         <button id="sendBtn" class="primary" type="submit">Send</button>
       </form>
     </main>
   </div>
   <script>
-    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false, speakTimer = null;
+    let currentConv = null, pendingImage = null, hasMsgsInCurrent = false, speakTimer = null, lastAttempt = null;
+    const triggeredTasks = new Set();
     const REFRESH_MS = 48 * 60 * 60 * 1000;
     const nowTs = Date.now();
     const lastVisit = Number(localStorage.getItem('amban_last_visit') || 0);
-    if (lastVisit && (nowTs - lastVisit) >= REFRESH_MS) {{
-      currentConv = null;
-    }}
+    if (lastVisit && (nowTs - lastVisit) >= REFRESH_MS) {{ currentConv = null; }}
     localStorage.setItem('amban_last_visit', String(nowTs));
 
     if ('speechSynthesis' in window) {{
       window.speechSynthesis.getVoices();
       window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+    }}
+    if ('Notification' in window && Notification.permission === 'default') {{
+      Notification.requestPermission().catch(() => {{}});
+    }}
+
+    function playAlarmBeep() {{
+      try {{
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = 880;
+        osc.connect(ctx.destination);
+        osc.start();
+        setTimeout(() => {{ osc.stop(); ctx.close(); }}, 900);
+      }} catch (_) {{}}
     }}
 
     function openSidebar() {{ document.getElementById('sidebar').classList.add('open'); document.getElementById('backdrop').classList.add('open'); updateNewChatVisibility(); }}
@@ -684,19 +836,10 @@ def ui():
     }}
     function escapeHtml(s) {{ return String(s || '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
     function toPlainSpeechText(text) {{
-      return String(text || '')
-        .replace(/```[\\s\\S]*?```/g, ' code block ')
-        .replace(/`([^`]+)`/g, '$1')
-        .replace(/[*_#>-]+/g, ' ')
-        .replace(/\\s+/g, ' ')
-        .trim()
-        .slice(0, 700);
+      return String(text || '').replace(/```[\\s\\S]*?```/g, ' code block ').replace(/`([^`]+)`/g, '$1').replace(/[*_#>-]+/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 700);
     }}
     function speakText(text) {{
-      if (!('speechSynthesis' in window)) {{
-        alert('ഈ ബ്രൗസറിൽ Speech synthesis സപ്പോർട്ട് ഇല്ല.');
-        return;
-      }}
+      if (!('speechSynthesis' in window)) return;
       const clean = toPlainSpeechText(text);
       if (!clean) return;
       window.speechSynthesis.cancel();
@@ -708,9 +851,8 @@ def ui():
         const chosen = voices.find(v => hasMl ? v.lang.toLowerCase().startsWith('ml') : v.lang.toLowerCase().startsWith('en'));
         if (chosen) u.voice = chosen;
         u.lang = hasMl ? 'ml-IN' : 'en-US';
-        u.rate = 1.0;
-        u.onerror = () => {{ clearInterval(speakTimer); }};
-        u.onend = () => {{ clearInterval(speakTimer); }};
+        u.onerror = () => clearInterval(speakTimer);
+        u.onend = () => clearInterval(speakTimer);
         window.speechSynthesis.speak(u);
         speakTimer = setInterval(() => {{
           if (!window.speechSynthesis.speaking) {{ clearInterval(speakTimer); return; }}
@@ -722,6 +864,17 @@ def ui():
       const m = /^data:image\\/([a-zA-Z0-9+.-]+);base64,/.exec(String(src || ''));
       if (!m) return 'png';
       return m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
+    }}
+    function renderErrorBubble(el, errMsg) {{
+      el.className = 'msg ai';
+      el.innerHTML = `<div>${{escapeHtml(errMsg)}}</div><div class="ai-footer"><button class="retry-btn" type="button">↻ Retry</button></div>`;
+      const btn = el.querySelector('.retry-btn');
+      btn.onclick = () => {{
+        if (!lastAttempt) return;
+        document.getElementById('inp').value = lastAttempt.text || '';
+        pendingImage = lastAttempt.img || null;
+        sendMsg(new Event('submit'), Boolean(lastAttempt.forceImg));
+      }};
     }}
     function renderAiBubble(el, msgObj) {{
       el.className = 'msg ai';
@@ -746,9 +899,7 @@ def ui():
             if (!res.ok) throw new Error(data.detail || 'Retry failed');
             await openConv(currentConv);
           }} catch (err) {{
-            alert('Retry error: ' + err);
-            retryBtn.disabled = false;
-            retryBtn.textContent = '↻ Retry';
+            renderErrorBubble(el, 'Retry failed: ' + err);
           }}
         }};
       }}
@@ -756,11 +907,7 @@ def ui():
     function renderUserBubble(el, msgObj) {{
       el.className = 'msg user';
       el.innerHTML = '';
-      if (msgObj.image_data) {{
-        const im = document.createElement('img');
-        im.src = msgObj.image_data;
-        el.appendChild(im);
-      }}
+      if (msgObj.image_data) {{ const im = document.createElement('img'); im.src = msgObj.image_data; el.appendChild(im); }}
       const t = document.createElement('div');
       t.textContent = msgObj.content || '';
       el.appendChild(t);
@@ -809,8 +956,8 @@ def ui():
           await openConv(currentConv);
           loadConvs();
         }} catch (err) {{
-          alert('Edit error: ' + err);
           renderUserBubble(el, msgObj);
+          alert('Edit error: ' + err);
         }}
       }};
       foot.appendChild(cancelBtn);
@@ -842,6 +989,39 @@ def ui():
       if (!val) return;
       inp.value = val;
       sendMsg(new Event('submit'), true);
+    }}
+    async function loadTasks() {{
+      try {{
+        const res = await fetch('/api/tasks');
+        const tasks = await res.json();
+        const box = document.getElementById('taskList');
+        box.innerHTML = '';
+        const now = Date.now();
+        tasks.forEach(tk => {{
+          const row = document.createElement('div');
+          row.className = 'task-row';
+          const lbl = document.createElement('div');
+          lbl.style.flex = '1';
+          const timeStr = tk.due_at ? new Date(tk.due_at).toLocaleTimeString([], {{hour:'2-digit', minute:'2-digit'}}) : '';
+          lbl.textContent = (timeStr ? `[${{timeStr}}] ` : '') + tk.title;
+          const del = document.createElement('button');
+          del.className = 'del-btn';
+          del.textContent = '✕';
+          del.onclick = async () => {{ await fetch(`/api/tasks/${{tk.id}}`, {{method:'DELETE'}}); loadTasks(); }};
+          row.appendChild(lbl); row.appendChild(del); box.appendChild(row);
+          if (tk.due_at && !triggeredTasks.has(tk.id)) {{
+            const dueTs = Date.parse(tk.due_at);
+            if (!Number.isNaN(dueTs) && now >= dueTs && (now - dueTs) < 120000) {{
+              triggeredTasks.add(tk.id);
+              playAlarmBeep();
+              speakText('Alarm: ' + tk.title);
+              if ('Notification' in window && Notification.permission === 'granted') {{
+                new Notification('AMBAN.AI Alarm', {{body: tk.title}});
+              }}
+            }}
+          }}
+        }});
+      }} catch (_) {{}}
     }}
     async function loadConvs() {{
       const res = await fetch('/api/convs'); const data = await res.json();
@@ -877,9 +1057,8 @@ def ui():
       let text = inp.value.trim();
       const img = pendingImage;
       if (!text && !img) return;
-      if (forceImg && !img && !text.toLowerCase().startsWith('/img ')) {{
-        text = '/img ' + text;
-      }}
+      if (forceImg && !img && !text.toLowerCase().startsWith('/img ')) {{ text = '/img ' + text; }}
+      lastAttempt = {{text, img, forceImg}};
       inp.value = ''; clearImage(); inp.disabled = true; sendBtn.disabled = true; hasMsgsInCurrent = true; updateNewChatVisibility();
       const box = document.getElementById('msgs');
       const u = document.createElement('div');
@@ -893,18 +1072,19 @@ def ui():
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Error');
         currentConv = data.conv_id || currentConv;
-        if (currentConv) {{
-          await openConv(currentConv);
-        }} else {{
-          renderAiBubble(loader, {{id: data.assistant_msg_id, content: data.reply || 'Done', provider: data.provider, image_data: data.generated_image || null}});
-        }}
+        if (currentConv) {{ await openConv(currentConv); }}
+        else {{ renderAiBubble(loader, {{id: data.assistant_msg_id, content: data.reply || 'Done', provider: data.provider, image_data: data.generated_image || null}}); }}
         loadConvs();
+        loadTasks();
       }} catch (err) {{
         const msg = String(err || '');
-        loader.textContent = msg.includes('Failed to fetch') ? 'Server waking up. 10-20s kazhinju വീണ്ടും അയക്കുക.' : 'Error: ' + msg;
+        const textErr = msg.includes('Failed to fetch') ? 'Server waking up. 10-20s kazhinju വീണ്ടും അയക്കുക.' : 'Error: ' + msg;
+        renderErrorBubble(loader, textErr);
       }} finally {{ inp.disabled = false; sendBtn.disabled = false; inp.focus(); box.scrollTop = box.scrollHeight; }}
     }}
     loadConvs();
+    loadTasks();
+    setInterval(loadTasks, 20000);
   </script>
 </body>
 </html>
@@ -1072,6 +1252,19 @@ async def chat(req: ChatIn):
     now = datetime.now(timezone.utc).isoformat()
     save_memory_if_explicit(req.message)
 
+    reminder = parse_reminder_from_text(req.message) if not req.image_data else None
+    task_note = ""
+    if reminder:
+        title_t, due_iso = reminder
+        t_conn = db()
+        t_conn.execute(
+            "INSERT INTO tasks (id, title, due_at, done, created_at) VALUES (?, ?, ?, 0, ?)",
+            (str(uuid.uuid4()), title_t, due_iso, now),
+        )
+        t_conn.commit()
+        t_conn.close()
+        task_note = f"Saved reminder: **{title_t}**" + (f" at `{due_iso[11:16]}` IST." if due_iso else ".")
+
     conn = db()
     conv_id = req.conv_id or str(uuid.uuid4())
     title = (req.message or "Photo search")[:35]
@@ -1105,6 +1298,8 @@ async def chat(req: ChatIn):
 
     try:
         reply, provider = await run_chat_turn(conn, conv_id, req.message, req.image_data)
+        if task_note:
+            reply = f"{task_note}\n\n{reply}"
     except Exception as e:
         CACHED_GROQ_MODEL = None
         conn.commit()
