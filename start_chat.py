@@ -900,10 +900,33 @@ def ui():
     main {{ flex: 1; display: flex; flex-direction: column; min-width: 0; height: 100dvh; }}
     .topbar {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 11px 16px; border-bottom: 1px solid var(--border); background: rgba(11, 15, 23, 0.78); backdrop-filter: blur(12px); }}
     .topbar-left {{ display: flex; align-items: center; gap: 10px; }}
+    .bot-wrap {{ display: inline-flex; align-items: center; gap: 9px; }}
+    .bot-svg {{ width: 26px; height: 26px; flex-shrink: 0; animation: botFloat 2.6s ease-in-out infinite; }}
+    .bot-eye {{ transform-box: fill-box; transform-origin: center; animation: botBlink 4.2s infinite; }}
+    body.thinking .bot-svg {{ animation: botPulse 0.9s ease-in-out infinite; filter: drop-shadow(0 0 8px rgba(16,185,129,0.75)); }}
+    @keyframes botFloat {{ 0%, 100% {{ transform: translateY(0px); }} 50% {{ transform: translateY(-2.5px); }} }}
+    @keyframes botBlink {{ 0%, 92%, 100% {{ transform: scaleY(1); }} 96% {{ transform: scaleY(0.12); }} }}
+    @keyframes botPulse {{ 0%, 100% {{ transform: scale(1); }} 50% {{ transform: scale(1.12); }} }}
     .mode-pill {{ font-size: 11px; color: #a7f3d0; background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.3); padding: 3px 9px; border-radius: 999px; font-weight: 600; }}
     .menu-btn {{ background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 7px 11px; cursor: pointer; font-size: 14px; transition: 0.15s ease; }}
     .menu-btn:hover {{ border-color: rgba(16,185,129,0.5); }}
-    #msgs {{ flex: 1; padding: 18px 16px; overflow-y: auto; scroll-behavior: smooth; }}
+    #msgs {{ position: relative; flex: 1; padding: 18px 16px; overflow-y: auto; scroll-behavior: smooth; }}
+    #msgs::before {{
+      content: "OWNER • UTHU";
+      position: fixed;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      font-size: clamp(34px, 8vw, 88px);
+      font-weight: 900;
+      letter-spacing: 0.24em;
+      color: rgba(148, 163, 184, 0.045);
+      transform: rotate(-18deg);
+      pointer-events: none;
+      user-select: none;
+      z-index: 0;
+    }}
+    #msgs > * {{ position: relative; z-index: 1; }}
     .empty-state {{ max-width: 620px; margin: 10vh auto; text-align: center; padding: 24px; border: 1px solid var(--border); border-radius: 18px; background: rgba(17, 24, 39, 0.65); }}
     .empty-state h2 {{ margin: 0 0 8px; font-size: 20px; }}
     .empty-state p {{ margin: 0 0 16px; color: var(--muted); font-size: 13px; }}
@@ -963,7 +986,19 @@ def ui():
       <div class="topbar">
         <div class="topbar-left">
           <button class="menu-btn" type="button" onclick="openSidebar()">☰</button>
-          <div class="brand-badge"><span>{APP_NAME}</span></div>
+          <div class="bot-wrap">
+            <svg class="bot-svg" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+              <line x1="18" y1="3" x2="18" y2="9" stroke="#10b981" stroke-width="2.4" stroke-linecap="round"/>
+              <circle cx="18" cy="3" r="2.4" fill="#34d399"/>
+              <rect x="7" y="9" width="22" height="18" rx="6" fill="#1e293b" stroke="#10b981" stroke-width="2"/>
+              <circle class="bot-eye" cx="14" cy="18" r="2.3" fill="#34d399"/>
+              <circle class="bot-eye" cx="22" cy="18" r="2.3" fill="#34d399"/>
+              <path d="M14 23.2C15.5 24.4 20.5 24.4 22 23.2" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round"/>
+              <rect x="4" y="15" width="3" height="6" rx="1.5" fill="#06b6d4"/>
+              <rect x="29" y="15" width="3" height="6" rx="1.5" fill="#06b6d4"/>
+            </svg>
+            <span style="font-weight:700;">{APP_NAME}</span>
+          </div>
         </div>
         <div class="mode-pill">Bridge Mode • Fast</div>
       </div>
@@ -1119,6 +1154,7 @@ def ui():
         retryBtn.onclick = async () => {{
           retryBtn.disabled = true;
           retryBtn.textContent = 'Retrying...';
+          document.body.classList.add('thinking');
           try {{
             const res = await fetch(`/api/convs/${{currentConv}}/msgs/${{msgObj.id}}/retry`, {{ method: 'POST' }});
             const data = await res.json();
@@ -1126,6 +1162,8 @@ def ui():
             await openConv(currentConv);
           }} catch (err) {{
             renderErrorBubble(el, 'Retry failed: ' + err);
+          }} finally {{
+            document.body.classList.remove('thinking');
           }}
         }};
       }}
@@ -1171,6 +1209,7 @@ def ui():
         if (!updated) return;
         saveBtn.disabled = true;
         saveBtn.textContent = 'Updating...';
+        document.body.classList.add('thinking');
         try {{
           const res = await fetch(`/api/convs/${{currentConv}}/msgs/${{msgObj.id}}`, {{
             method: 'PUT',
@@ -1184,6 +1223,8 @@ def ui():
         }} catch (err) {{
           renderUserBubble(el, msgObj);
           alert('Edit error: ' + err);
+        }} finally {{
+          document.body.classList.remove('thinking');
         }}
       }};
       foot.appendChild(cancelBtn);
@@ -1288,6 +1329,7 @@ def ui():
       if (forceImg && !img && !text.toLowerCase().startsWith('/img ')) {{ text = '/img ' + text; }}
       lastAttempt = {{text, img, forceImg}};
       inp.value = ''; clearImage(); inp.disabled = true; sendBtn.disabled = true; hasMsgsInCurrent = true; updateNewChatVisibility();
+      document.body.classList.add('thinking');
       const box = document.getElementById('msgs');
       if (box.querySelector('.empty-state')) box.innerHTML = '';
       const u = document.createElement('div');
@@ -1309,7 +1351,10 @@ def ui():
         const msg = String(err || '');
         const textErr = msg.includes('Failed to fetch') ? 'Server waking up. 10-20s kazhinju വീണ്ടും അയക്കുക.' : 'Error: ' + msg;
         renderErrorBubble(loader, textErr);
-      }} finally {{ inp.disabled = false; sendBtn.disabled = false; inp.focus(); box.scrollTop = box.scrollHeight; }}
+      }} finally {{
+        document.body.classList.remove('thinking');
+        inp.disabled = false; sendBtn.disabled = false; inp.focus(); box.scrollTop = box.scrollHeight;
+      }}
     }}
     renderEmptyState();
     loadConvs();
