@@ -40,13 +40,15 @@ POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 APP_NAME = "AMBAN.AI"
 app = FastAPI()
 
-CACHED_GEMINI_MODEL: str | None = None
+CACHED_GEMINI_MODELS: list[str] = []
+CACHED_GEMINI_TS = 0.0
 CACHED_GROQ_MODEL: str | None = None
 LAST_CLEANUP_TS = 0.0
 CLEANUP_INTERVAL_SEC = 6 * 3600
 
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 REPEAT_LOOP_RE = re.compile(r"(.{2,12})\1{4,}")
+PIN_RE = re.compile(r"\b([1-9][0-9]{5})\b")
 
 
 class DBConn:
@@ -218,6 +220,43 @@ def wants_image_gen(text: str) -> str | None:
     return None
 
 
+async def fetch_pincode_info(pin: str) -> str:
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            r = await client.get(f"https://api.postalpincode.in/pincode/{pin}")
+            r.raise_for_status()
+            data = r.json() or []
+            if not data or data[0].get("Status") != "Success":
+                return f"India Post API: PIN {pin} not found."
+            offices = data[0].get("PostOffice") or []
+            names = ", ".join(o.get("Name", "") for o in offices[:6] if o.get("Name"))
+            dist = offices[0].get("District", "")
+            state = offices[0].get("State", "")
+            return f"Verified India Post ({pin}): District={dist}, State={state}, PostOffices={names}"
+    except Exception:
+        return f"India Post API: unreachable for {pin}; do not guess."
+
+
+async def fetch_postoffice_by_name(place: str) -> str:
+    q = place.strip()
+    if not q:
+        return ""
+    try:
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}")
+            r.raise_for_status()
+            data = r.json() or []
+            if not data or data[0].get("Status") != "Success":
+                return ""
+            offices = data[0].get("PostOffice") or []
+            items = []
+            for o in offices[:6]:
+                items.append(f"{o.get('Name')} ({o.get('District')}, {o.get('State')}) - PIN {o.get('Pincode')}")
+            return "Verified India Post Offices: " + " | ".join(items)
+    except Exception:
+        return ""
+
+
 def parse_route_query(text: str) -> tuple[str, str] | None:
     t = (text or "").strip()
     patterns = [
@@ -230,18 +269,8 @@ def parse_route_query(text: str) -> tuple[str, str] | None:
     for pat in patterns:
         m = re.search(pat, t, re.IGNORECASE)
         if m:
-            orig = re.sub(
-                r"^(?:distance\s+(?:between|from)\s+|from\s+|route\s+from\s+)",
-                "",
-                m.group(1),
-                flags=re.IGNORECASE,
-            ).strip()
-            dest = re.sub(
-                r"\s+(?:distance|km|route|dhooram|dhoooram|povan|pokan|vazhi|travel).*$",
-                "",
-                m.group(2),
-                flags=re.IGNORECASE,
-            ).strip()
+            orig = re.sub(r"^(?:distance\s+(?:between|from)\s+|from\s+|route\s+from\s+)", "", m.group(1), flags=re.IGNORECASE).strip()
+            dest = re.sub(r"\s+(?:distance|km|route|dhooram|dhoooram|povan|pokan|vazhi|travel).*$", "", m.group(2), flags=re.IGNORECASE).strip()
             if orig and dest and orig.lower() != dest.lower():
                 return orig, dest
     return None
@@ -271,17 +300,11 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
 async def fetch_route_info(orig: str, dest: str) -> str:
     g1, g2 = await asyncio.gather(geocode_place(orig), geocode_place(dest))
     if not g1 or not g2:
-        maps_fallback = (
-            f"https://www.google.com/maps/dir/?api=1"
-            f"&origin={quote(orig)}&destination={quote(dest)}&travelmode=driving"
-        )
+        maps_fallback = f"https://www.google.com/maps/dir/?api=1&origin={quote(orig)}&destination={quote(dest)}&travelmode=driving"
         return f"Verified Route: unavailable. Check Maps: {maps_fallback}"
     lat1, lon1, name1 = g1
     lat2, lon2, name2 = g2
-    maps_url = (
-        f"https://www.google.com/maps/dir/?api=1"
-        f"&origin={quote(name1)}&destination={quote(name2)}&travelmode=driving"
-    )
+    maps_url = f"https://www.google.com/maps/dir/?api=1&origin={quote(name1)}&destination={quote(name2)}&travelmode=driving"
     try:
         async with httpx.AsyncClient(timeout=6.0) as client:
             r = await client.get(
@@ -296,7 +319,7 @@ async def fetch_route_info(orig: str, dest: str) -> str:
             car_min = routes[0]["duration"] / 60.0
             return (
                 f"Verified Route ({name1} -> {name2}): ~{km:.1f} km, driving ~{car_min:.0f} min. "
-                f"Compare KSRTC/bus, bike, car, and train options in Maps: {maps_url}"
+                f"Check Maps for KSRTC/bus/bike/train: {maps_url}"
             )
     except Exception:
         return f"Verified Route: unavailable. Check Maps: {maps_url}"
@@ -379,35 +402,50 @@ async def fetch_ddg_search(query: str) -> str:
         return ""
 
 
-async def pick_gemini_model(key: str) -> str:
-    global CACHED_GEMINI_MODEL
-    forced = os.getenv("GEMINI_MODEL", "").strip()
-    if forced:
-        CACHED_GEMINI_MODEL = forced.removeprefix("models/")
-        return CACHED_GEMINI_MODEL
-    if CACHED_GEMINI_MODEL:
-        return CACHED_GEMINI_MODEL
-    async with httpx.AsyncClient(timeout=6.0) as client:
-        r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
-        r.raise_for_status()
-        models = r.json().get("models", [])
-        candidates = [
-            m.get("name", "").removeprefix("models/")
-            for m in models
-            if m.get("name") and "generateContent" in m.get("supportedGenerationMethods", [])
+async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[str]:
+    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS
+    now = time.monotonic()
+    forced = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/")
+    discovered: list[str] = []
+
+    if force_refresh or not CACHED_GEMINI_MODELS or (now - CACHED_GEMINI_TS) > 900:
+        try:
+            async with httpx.AsyncClient(timeout=7.0) as client:
+                r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
+                r.raise_for_status()
+                models = r.json().get("models", [])
+                discovered = [
+                    m.get("name", "").removeprefix("models/")
+                    for m in models
+                    if m.get("name") and "generateContent" in m.get("supportedGenerationMethods", [])
+                ]
+        except Exception:
+            discovered = []
+
+        defaults = [
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-flash-latest",
+            "gemini-1.5-flash",
         ]
-        for pref in ("gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-flash-latest", "gemini-1.5-flash"):
-            if pref in candidates:
-                CACHED_GEMINI_MODEL = pref
-                return pref
-        for name in candidates:
-            if "flash" in name:
-                CACHED_GEMINI_MODEL = name
-                return name
-        if candidates:
-            CACHED_GEMINI_MODEL = candidates[0]
-            return candidates[0]
-    raise RuntimeError("No Gemini model found")
+        ordered: list[str] = []
+        if forced:
+            ordered.append(forced)
+        for p in defaults:
+            if (not discovered or p in discovered) and p not in ordered:
+                ordered.append(p)
+        for d in discovered:
+            if "flash" in d and d not in ordered:
+                ordered.append(d)
+        for d in discovered:
+            if d not in ordered:
+                ordered.append(d)
+        if not ordered:
+            ordered = [forced] if forced else defaults
+        CACHED_GEMINI_MODELS = ordered[:6]
+        CACHED_GEMINI_TS = now
+    return CACHED_GEMINI_MODELS
 
 
 async def pick_groq_model(key: str) -> str:
@@ -437,7 +475,53 @@ async def pick_groq_model(key: str) -> str:
     raise RuntimeError("No Groq chat model found")
 
 
-async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
+async def ask_gemini(prompt: str, system: str, image_data: str | None = None) -> tuple[str, str]:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("Missing GEMINI_API_KEY")
+    candidates = await get_gemini_candidates(key)
+    parts = [{"text": prompt}]
+    mime, raw = parse_data_url(image_data)
+    if mime and raw:
+        parts.append({
+            "inline_data": {
+                "mime_type": mime,
+                "data": base64.b64encode(raw).decode("ascii"),
+            }
+        })
+    payload = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0.35},
+    }
+    last_err = ""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(16.0, connect=4.0)) as client:
+        for idx, model in enumerate(candidates):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+            try:
+                r = await client.post(url, json=payload)
+                if r.status_code in (400, 404, 429, 503):
+                    last_err = f"{model}: HTTP {r.status_code}"
+                    if r.status_code == 404 and idx == 0:
+                        candidates = await get_gemini_candidates(key, force_refresh=True)
+                    continue
+                r.raise_for_status()
+                reply = clean_ai_reply(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+                if has_repetition_loop(reply):
+                    last_err = f"{model}: repetition loop"
+                    continue
+                # Promote working model to front of cache
+                if model in CACHED_GEMINI_MODELS:
+                    CACHED_GEMINI_MODELS.remove(model)
+                    CACHED_GEMINI_MODELS.insert(0, model)
+                return reply, f"gemini:{model}"
+            except Exception as e:
+                last_err = f"{model}: {type(e).__name__}: {e}"
+                continue
+    raise RuntimeError(last_err or "All Gemini models failed")
+
+
+async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[str, str]:
     global CACHED_GROQ_MODEL
     if has_image:
         raise RuntimeError("Groq text fallback skipped for image input")
@@ -452,8 +536,8 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
                 headers={"Authorization": f"Bearer {key}"},
                 json={
                     "model": model,
-                    "temperature": 0.35,
-                    "frequency_penalty": 0.5,
+                    "temperature": 0.15,
+                    "frequency_penalty": 0.6,
                     "messages": [
                         {"role": "system", "content": system},
                         {"role": "user", "content": prompt},
@@ -469,64 +553,19 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
             if looks_arabic_heavy(reply) or has_repetition_loop(reply):
                 CACHED_GROQ_MODEL = None
                 raise RuntimeError("Groq output failed quality/loop check")
-            return reply
+            return reply, f"groq:{model}"
     raise RuntimeError("Groq retry exhausted")
-
-
-async def ask_gemini(prompt: str, system: str, image_data: str | None = None) -> str:
-    global CACHED_GEMINI_MODEL
-    key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError("Missing GEMINI_API_KEY")
-    model = await pick_gemini_model(key)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-    parts = [{"text": prompt}]
-    mime, raw = parse_data_url(image_data)
-    if mime and raw:
-        parts.append({
-            "inline_data": {
-                "mime_type": mime,
-                "data": base64.b64encode(raw).decode("ascii"),
-            }
-        })
-    payload = {
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.45},
-    }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(16.0, connect=4.0)) as client:
-        for attempt in range(2):
-            try:
-                r = await client.post(url, json=payload)
-            except httpx.ReadTimeout:
-                if attempt == 0:
-                    await asyncio.sleep(0.3)
-                    continue
-                raise
-            if r.status_code in (404, 429, 503) and attempt == 0:
-                if r.status_code == 404:
-                    CACHED_GEMINI_MODEL = None
-                    model = await pick_gemini_model(key)
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-                await asyncio.sleep(0.4)
-                continue
-            r.raise_for_status()
-            reply = clean_ai_reply(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-            if has_repetition_loop(reply):
-                raise RuntimeError("Gemini output failed loop check")
-            return reply
-    raise RuntimeError("Gemini retry exhausted")
 
 
 async def generate(prompt: str, system: str, image_data: str | None = None):
     errors = []
-    order = [
+    for name, fn in (
         ("gemini", lambda p, s: ask_gemini(p, s, image_data)),
         ("groq", lambda p, s: ask_groq(p, s, bool(image_data))),
-    ]
-    for name, fn in order:
+    ):
         try:
-            return await fn(prompt, system), name
+            reply, provider_tag = await fn(prompt, system)
+            return reply, provider_tag
         except httpx.HTTPStatusError as e:
             errors.append(f"{name}: HTTP {e.response.status_code} - {e.response.text[:140]}")
         except Exception as e:
@@ -566,7 +605,6 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
             return await generate_hf_image(prompt)
         except Exception as e:
             errors.append(f"hf: {type(e).__name__}: {e}")
-
     clean = " ".join((prompt or "").split())[:300]
     encoded = quote(clean)
     endpoints = [
@@ -614,12 +652,11 @@ def build_system_prompt() -> str:
     return (
         f"You are {APP_NAME}, a sharp, candid bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
-        "Bridge Mode rules: "
-        "1) Be direct, practical, warm, and zero-fluff—no lecturing or robotic filler. "
-        "2) Cover broad A-to-Z topics cleanly, but strictly separate verified facts from guesses. "
-        "3) If live data, exact distances, prices, schedules, or current facts are missing, say 'Unverified here' and point to the exact check/link instead of bluffing. "
-        "4) Challenge wrong premises (like bad detours) plainly. "
-        "5) Reply in natural Malayalam, Manglish, or English; never add 'Assistant:' prefixes or repeat lines."
+        "Strict accuracy rules: "
+        "1) Never fabricate PIN codes, districts, sources, routes, prices, or live facts. "
+        "2) If Verified India Post or Verified Route is in Live context, use it faithfully; if missing, say 'Unverified here' without fake citations. "
+        "3) Challenge wrong premises (like bad detours) directly. "
+        "4) Reply in natural Malayalam, Manglish, or English with zero filler or 'Assistant:' prefixes."
     )
 
 
@@ -638,6 +675,16 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
     mem_text = get_memories()
 
     live_ctx = []
+    pin_match = PIN_RE.search(user_message or "")
+    if pin_match:
+        live_ctx.append(await fetch_pincode_info(pin_match.group(1)))
+    elif "pin" in (user_message or "").lower() or "pincode" in (user_message or "").lower():
+        words = [w.strip("?.,") for w in (user_message or "").split() if w.isalpha() and w.lower() not in ("pin", "pincode", "code", "etra", "evide", "enthu", "of", "the")]
+        if words:
+            po_info = await fetch_postoffice_by_name(words[0])
+            if po_info:
+                live_ctx.append(po_info)
+
     route_pair = parse_route_query(user_message)
     if route_pair:
         route_txt = await fetch_route_info(*route_pair)
@@ -675,6 +722,10 @@ def healthz():
         "db_ok": db_ok,
         "storage": "postgres" if USE_PG else "sqlite",
         "retention_days": RETENTION_DAYS,
+        "gemini_key_set": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "groq_key_set": bool(os.getenv("GROQ_API_KEY", "").strip()),
+        "cached_gemini_models": CACHED_GEMINI_MODELS,
+        "cached_groq_model": CACHED_GROQ_MODEL,
     }
 
 
@@ -692,23 +743,6 @@ def list_tasks():
         }
         for r in rows
     ]
-
-
-@app.post("/api/tasks")
-def create_task(req: TaskIn):
-    title = (req.title or "").strip()
-    if not title:
-        raise HTTPException(400, "Title required")
-    tid = str(uuid.uuid4())
-    now = datetime.now(timezone.utc).isoformat()
-    conn = db()
-    conn.execute(
-        "INSERT INTO tasks (id, title, due_at, done, created_at) VALUES (?, ?, ?, 0, ?)",
-        (tid, title[:160], (req.due_at or "").strip(), now),
-    )
-    conn.commit()
-    conn.close()
-    return {"id": tid, "title": title, "due_at": req.due_at, "done": False}
 
 
 @app.delete("/api/tasks/{task_id}")
@@ -817,7 +851,7 @@ def ui():
         <input id="fileInp" type="file" accept="image/*" style="display:none" onchange="onFilePick(event)" />
         <button type="button" class="icon-btn" onclick="document.getElementById('fileInp').click()">📎</button>
         <button type="button" class="icon-btn" onclick="quickGenImage()">🎨</button>
-        <input id="inp" type="text" placeholder="Chodikku, photo, /img, distance, alarm..." />
+        <input id="inp" type="text" placeholder="Chodikku, photo, /img, PIN, distance, alarm..." />
         <button id="sendBtn" class="primary" type="submit">Send</button>
       </form>
     </main>
@@ -892,8 +926,7 @@ def ui():
     function renderErrorBubble(el, errMsg) {{
       el.className = 'msg ai';
       el.innerHTML = `<div>${{escapeHtml(errMsg)}}</div><div class="ai-footer"><button class="retry-btn" type="button">↻ Retry</button></div>`;
-      const btn = el.querySelector('.retry-btn');
-      btn.onclick = () => {{
+      el.querySelector('.retry-btn').onclick = () => {{
         if (!lastAttempt) return;
         document.getElementById('inp').value = lastAttempt.text || '';
         pendingImage = lastAttempt.img || null;
