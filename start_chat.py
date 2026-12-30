@@ -33,6 +33,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 USE_PG = bool(DATABASE_URL and psycopg is not None)
 DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "bridgechat.db")))
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "2"))
+HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
 APP_NAME = "AMBAN.AI"
 app = FastAPI()
 
@@ -230,7 +231,7 @@ async def pick_gemini_model(key: str) -> str:
         r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}")
         r.raise_for_status()
         models = r.json().get("models", [])
-        for pref in ("gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash"):
+        for pref in ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash"):
             for m in models:
                 name = m.get("name", "").removeprefix("models/")
                 methods = m.get("supportedGenerationMethods", [])
@@ -371,8 +372,8 @@ async def generate(prompt: str, system: str, image_data: str | None = None):
         ]
         if image_data
         else [
-            ("groq", lambda p, s: ask_groq(p, s, False)),
             ("gemini", lambda p, s: ask_gemini(p, s, None)),
+            ("groq", lambda p, s: ask_groq(p, s, False)),
         ]
     )
     for name, fn in order:
@@ -385,15 +386,40 @@ async def generate(prompt: str, system: str, image_data: str | None = None):
     raise RuntimeError(" | ".join(errors))
 
 
-async def generate_free_image(prompt: str) -> str:
+async def generate_hf_image(prompt: str) -> tuple[str, str]:
+    if not HF_TOKEN:
+        raise RuntimeError("Missing HF_TOKEN")
+    clean = " ".join((prompt or "").split())[:500]
+    url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+    headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
+        r = await client.post(url, headers=headers, json={"inputs": clean})
+        r.raise_for_status()
+        ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
+        b64 = base64.b64encode(r.content).decode("ascii")
+        return f"data:{ctype};base64,{b64}", "hf-flux-schnell"
+
+
+async def generate_free_image(prompt: str) -> tuple[str, str]:
+    errors = []
+    if HF_TOKEN:
+        try:
+            return await generate_hf_image(prompt)
+        except Exception as e:
+            errors.append(f"hf: {type(e).__name__}: {e}")
+
     clean = " ".join((prompt or "").split())[:300]
     url = f"https://image.pollinations.ai/prompt/{quote(clean)}?width=768&height=768&nologo=true"
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True) as client:
-        r = await client.get(url)
-        r.raise_for_status()
-        ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
-        b64 = base64.b64encode(r.content).decode("ascii")
-        return f"data:{ctype};base64,{b64}"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True) as client:
+            r = await client.get(url)
+            r.raise_for_status()
+            ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
+            b64 = base64.b64encode(r.content).decode("ascii")
+            return f"data:{ctype};base64,{b64}", "pollinations-free"
+    except Exception as e:
+        errors.append(f"pollinations: {type(e).__name__}: {e}")
+    raise RuntimeError(" | ".join(errors))
 
 
 def save_memory_if_explicit(message: str):
@@ -418,7 +444,20 @@ def get_memories() -> str:
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "storage": "postgres" if USE_PG else "sqlite", "retention_days": RETENTION_DAYS}
+    db_ok = False
+    try:
+        conn = db()
+        conn.execute("SELECT 1")
+        conn.close()
+        db_ok = True
+    except Exception:
+        db_ok = False
+    return {
+        "ok": True,
+        "db_ok": db_ok,
+        "storage": "postgres" if USE_PG else "sqlite",
+        "retention_days": RETENTION_DAYS,
+    }
 
 
 @app.post("/api/generate-image")
@@ -427,8 +466,8 @@ async def api_generate_image(req: ImgIn):
     if not p:
         raise HTTPException(400, "Prompt required")
     try:
-        data_url = await generate_free_image(p)
-        return {"image_data": data_url, "provider": "pollinations-free"}
+        data_url, provider = await generate_free_image(p)
+        return {"image_data": data_url, "provider": provider}
     except Exception as e:
         raise HTTPException(502, f"Image gen failed: {e}")
 
@@ -682,8 +721,8 @@ async def chat(req: ChatIn):
     img_prompt = wants_image_gen(req.message) if not req.image_data else None
     if img_prompt:
         try:
-            gen_img = await generate_free_image(img_prompt)
-            return {"conv_id": req.conv_id, "reply": f"Generated: **{img_prompt}**", "provider": "pollinations-free", "generated_image": gen_img}
+            gen_img, provider = await generate_free_image(img_prompt)
+            return {"conv_id": req.conv_id, "reply": f"Generated: **{img_prompt}**", "provider": provider, "generated_image": gen_img}
         except Exception as e:
             raise HTTPException(502, f"Image generation failed: {e}")
 
