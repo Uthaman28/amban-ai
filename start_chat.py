@@ -42,7 +42,7 @@ app = FastAPI()
 CACHED_GEMINI_MODEL: str | None = None
 CACHED_GROQ_MODEL: str | None = None
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
-REPEAT_LOOP_RE = re.compile(r"(.{2,6})\1{6,}")
+REPEAT_LOOP_RE = re.compile(r"(.{2,12})\1{4,}")
 
 
 class DBConn:
@@ -121,6 +121,10 @@ class ChatIn(BaseModel):
     image_data: str | None = None
 
 
+class EditMsgIn(BaseModel):
+    message: str
+
+
 class ImgIn(BaseModel):
     prompt: str
 
@@ -143,18 +147,37 @@ def looks_arabic_heavy(text: str) -> bool:
     if not text:
         return False
     arabic_chars = len(ARABIC_RE.findall(text))
-    return arabic_chars >= 8 and arabic_chars > len(text) * 0.15
+    return arabic_chars >= 6 and arabic_chars > len(text) * 0.12
 
 
-def looks_repeat_loop(text: str) -> bool:
+def has_repetition_loop(text: str) -> bool:
     if not text:
         return False
-    return bool(REPEAT_LOOP_RE.search(text))
+    if REPEAT_LOOP_RE.search(text):
+        return True
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) >= 4 and len(set(lines)) <= max(1, len(lines) // 3):
+        return True
+    chunks = [text[i:i + 24] for i in range(0, max(0, len(text) - 24), 24)]
+    if len(chunks) >= 6 and (len(chunks) - len(set(chunks))) >= 3:
+        return True
+    words = text.split()
+    if len(words) >= 20:
+        trigrams = [" ".join(words[i:i + 3]) for i in range(len(words) - 2)]
+        if len(trigrams) - len(set(trigrams)) >= 5:
+            return True
+    return False
+
+
+def clean_ai_reply(text: str) -> str:
+    s = (text or "").strip()
+    s = re.sub(r"^(Assistant|AMBAN\.AI)\s*:\s*", "", s, flags=re.IGNORECASE).strip()
+    return s
 
 
 def sanitize_summary(summary: str | None) -> str:
     s = (summary or "").strip()
-    if not s or looks_arabic_heavy(s) or looks_repeat_loop(s):
+    if not s or looks_arabic_heavy(s) or has_repetition_loop(s):
         return ""
     return s
 
@@ -275,13 +298,12 @@ async def pick_groq_model(key: str) -> str:
         r.raise_for_status()
         data = r.json().get("data", [])
         ids = [m.get("id", "") for m in data if m.get("id")]
-        skip = ("orpheus", "whisper", "playai", "guard", "tts", "safeguard", "audio", "arabic")
+        skip = ("orpheus", "whisper", "playai", "guard", "tts", "safeguard", "audio", "arabic", "8b")
         for pref in (
             "llama-3.3-70b-versatile",
             "llama-4-scout-17b-16e-instruct",
             "qwen/qwen3-32b",
             "gemma2-9b-it",
-            "llama-3.1-8b-instant",
         ):
             if pref in ids:
                 CACHED_GROQ_MODEL = pref
@@ -309,7 +331,8 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
                 headers={"Authorization": f"Bearer {key}"},
                 json={
                     "model": model,
-                    "temperature": 0.3,
+                    "temperature": 0.25,
+                    "frequency_penalty": 0.5,
                     "messages": [
                         {"role": "system", "content": system},
                         {"role": "user", "content": prompt},
@@ -321,11 +344,10 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> str:
                 model = await pick_groq_model(key)
                 continue
             r.raise_for_status()
-            reply = r.json()["choices"][0]["message"]["content"]
-            if (looks_arabic_heavy(reply) or looks_repeat_loop(reply)) and attempt == 0 and not os.getenv("GROQ_MODEL"):
+            reply = clean_ai_reply(r.json()["choices"][0]["message"]["content"])
+            if looks_arabic_heavy(reply) or has_repetition_loop(reply):
                 CACHED_GROQ_MODEL = None
-                model = await pick_groq_model(key)
-                continue
+                raise RuntimeError("Groq output failed quality/loop check")
             return reply
     raise RuntimeError("Groq retry exhausted")
 
@@ -349,6 +371,7 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     payload = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0.35},
     }
     async with httpx.AsyncClient(timeout=httpx.Timeout(24.0, connect=6.0)) as client:
         for attempt in range(2):
@@ -367,23 +390,19 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
                 await asyncio.sleep(1.0)
                 continue
             r.raise_for_status()
-            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            reply = clean_ai_reply(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+            if has_repetition_loop(reply):
+                raise RuntimeError("Gemini output failed loop check")
+            return reply
     raise RuntimeError("Gemini retry exhausted")
 
 
 async def generate(prompt: str, system: str, image_data: str | None = None):
     errors = []
-    order = (
-        [
-            ("gemini", lambda p, s: ask_gemini(p, s, image_data)),
-            ("groq", lambda p, s: ask_groq(p, s, bool(image_data))),
-        ]
-        if image_data
-        else [
-            ("gemini", lambda p, s: ask_gemini(p, s, None)),
-            ("groq", lambda p, s: ask_groq(p, s, False)),
-        ]
-    )
+    order = [
+        ("gemini", lambda p, s: ask_gemini(p, s, image_data)),
+        ("groq", lambda p, s: ask_groq(p, s, bool(image_data))),
+    ]
     for name, fn in order:
         try:
             return await fn(prompt, system), name
@@ -398,24 +417,25 @@ async def generate_hf_image(prompt: str) -> tuple[str, str]:
     if not HF_TOKEN:
         raise RuntimeError("Missing HF_TOKEN")
     clean = " ".join((prompt or "").split())[:500]
-    urls = [
-        f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}",
-        f"https://api-inference.huggingface.co/models/{HF_IMAGE_MODEL}",
-    ]
+    models_to_try = [HF_IMAGE_MODEL, "stabilityai/stable-diffusion-xl-base-1.0"]
     headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
     last_err = None
     async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
-        for url in urls:
-            try:
-                r = await client.post(url, headers=headers, json={"inputs": clean})
-                r.raise_for_status()
-                ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
-                if not ctype.startswith("image/"):
-                    raise RuntimeError(f"Non-image response: {ctype}")
-                b64 = base64.b64encode(r.content).decode("ascii")
-                return f"data:{ctype};base64,{b64}", "hf-flux"
-            except Exception as e:
-                last_err = e
+        for model_id in dict.fromkeys(models_to_try):
+            for base_url in (
+                f"https://router.huggingface.co/hf-inference/models/{model_id}",
+                f"https://api-inference.huggingface.co/models/{model_id}",
+            ):
+                try:
+                    r = await client.post(base_url, headers=headers, json={"inputs": clean})
+                    r.raise_for_status()
+                    ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
+                    if not ctype.startswith("image/"):
+                        raise RuntimeError(f"Non-image response: {ctype}")
+                    b64 = base64.b64encode(r.content).decode("ascii")
+                    return f"data:{ctype};base64,{b64}", "hf-flux"
+                except Exception as e:
+                    last_err = e
     raise RuntimeError(str(last_err))
 
 
@@ -428,19 +448,24 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
             errors.append(f"hf: {type(e).__name__}: {e}")
 
     clean = " ".join((prompt or "").split())[:300]
-    url = f"https://image.pollinations.ai/prompt/{quote(clean)}?width=768&height=768&nologo=true"
+    encoded = quote(clean)
+    endpoints = [
+        f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=768&height=768&nologo=true",
+        f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=768&height=768&nologo=true",
+    ]
     headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), follow_redirects=True) as client:
-            r = await client.get(url, headers=headers)
-            r.raise_for_status()
-            ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
-            if not ctype.startswith("image/"):
-                raise RuntimeError(f"Non-image response: {ctype}")
-            b64 = base64.b64encode(r.content).decode("ascii")
-            return f"data:{ctype};base64,{b64}", "pollinations"
-    except Exception as e:
-        errors.append(f"pollinations: {type(e).__name__}: {e}")
+    async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0), follow_redirects=True) as client:
+        for url in endpoints:
+            try:
+                r = await client.get(url, headers=headers)
+                r.raise_for_status()
+                ctype = (r.headers.get("content-type") or "image/jpeg").split(";")[0]
+                if not ctype.startswith("image/"):
+                    raise RuntimeError(f"Non-image response: {ctype}")
+                b64 = base64.b64encode(r.content).decode("ascii")
+                return f"data:{ctype};base64,{b64}", "pollinations"
+            except Exception as e:
+                errors.append(f"pollinations: {type(e).__name__}: {e}")
     raise RuntimeError(" | ".join(errors))
 
 
@@ -462,6 +487,50 @@ def get_memories() -> str:
     rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 8").fetchall()
     conn.close()
     return "\n".join(f"- {_row_val(r, 'fact')}" for r in rows)
+
+
+def build_system_prompt() -> str:
+    ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
+    return (
+        f"You are {APP_NAME}, a warm, human-like personal assistant and accurate exam mentor. "
+        f"Current time: {ist_now}. Location: Thiruvananthapuram, India. "
+        "For photos: extract visible text/OCR, identify objects accurately, never guess hidden facts. "
+        "For exams: give clear step-by-step reasoning, verify formulas, and mark uncertainty explicitly. "
+        "Reply in clean, natural Malayalam, Manglish, or English without repeating sentences or adding role prefixes. "
+        "Use ``` code blocks for code."
+    )
+
+
+async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_data: str | None) -> tuple[str, str]:
+    row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
+    recent = conn.execute(
+        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 8",
+        (conv_id,),
+    ).fetchall()
+    hist = "\n".join(
+        f"{_row_val(r, 'role')}: {_row_val(r, 'content')}"
+        for r in reversed(recent)
+        if not looks_arabic_heavy(_row_val(r, "content") or "") and not has_repetition_loop(_row_val(r, "content") or "")
+    )
+    clean_summary = sanitize_summary(_row_val(row, "summary", ""))
+    mem_text = get_memories()
+
+    live_ctx = []
+    if wants_web_search(user_message):
+        w = await fetch_weather_tvm()
+        if w:
+            live_ctx.append(w)
+        s = await fetch_ddg_search(user_message)
+        if s:
+            live_ctx.append(f"Web search:\n{s}")
+
+    prompt = (
+        (f"Memories:\n{mem_text}\n" if mem_text else "")
+        + (f"Summary: {clean_summary}\n" if clean_summary else "")
+        + (f"Live context:\n" + "\n".join(live_ctx) + "\n" if live_ctx else "")
+        + f"Recent:\n{hist}\nUser: {user_message or 'Identify and search everything visible in this image.'}"
+    )
+    return await generate(prompt, build_system_prompt(), image_data)
 
 
 @app.get("/healthz")
@@ -503,9 +572,9 @@ def ui():
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{APP_NAME}</title>
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
+  <link rel="stylesheet" href="[https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css](https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css)">
+  <script src="[https://cdn.jsdelivr.net/npm/marked/marked.min.js](https://cdn.jsdelivr.net/npm/marked/marked.min.js)"></script>
+  <script src="[https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js](https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js)"></script>
   <style>
     * {{ box-sizing: border-box; }}
     html, body {{ height: 100dvh; margin: 0; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; background: #111; color: #eee; }}
@@ -523,9 +592,12 @@ def ui():
     .user {{ background: #2563eb; margin-left: auto; white-space: pre-wrap; }}
     .ai {{ background: #222; border: 1px solid #333; }}
     .msg img {{ max-width: 100%; max-height: 320px; border-radius: 8px; display: block; margin: 8px 0; }}
-    .ai-footer {{ margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: #9ca3af; }}
-    .speak-btn, .dl-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }}
+    .ai-footer, .user-footer {{ margin-top: 8px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11px; color: #9ca3af; }}
+    .user-footer {{ justify-content: flex-end; color: #dbeafe; }}
+    .speak-btn, .dl-btn, .edit-btn {{ background: #2b2b2b; color: #e5e7eb; border: 1px solid #444; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }}
+    .edit-btn {{ background: rgba(0,0,0,0.28); border-color: rgba(255,255,255,0.28); color: #fff; }}
     .dl-btn {{ background: #10b981; color: #000; border: none; font-weight: 700; }}
+    .edit-box {{ width: 100%; min-height: 64px; padding: 8px; border-radius: 8px; border: 1px solid #93c5fd; background: #1e3a8a; color: #fff; font: inherit; resize: vertical; }}
     .conv-row {{ display: flex; align-items: center; gap: 6px; margin-top: 6px; background: #242424; border-radius: 8px; padding: 7px 8px; }}
     .conv-title {{ flex: 1; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }}
     .del-btn {{ background: transparent; color: #f87171; border: 1px solid #522; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 12px; }}
@@ -605,7 +677,7 @@ def ui():
         .replace(/[*_#>-]+/g, ' ')
         .replace(/\\s+/g, ' ')
         .trim()
-        .slice(0, 600);
+        .slice(0, 700);
     }}
     function speakText(text) {{
       if (!('speechSynthesis' in window)) {{
@@ -616,20 +688,22 @@ def ui():
       if (!clean) return;
       window.speechSynthesis.cancel();
       clearInterval(speakTimer);
-      const u = new SpeechSynthesisUtterance(clean);
-      const voices = window.speechSynthesis.getVoices() || [];
-      const hasMl = /[\\u0D00-\\u0D7F]/.test(clean);
-      const chosen = voices.find(v => hasMl ? v.lang.toLowerCase().startsWith('ml') : v.lang.toLowerCase().startsWith('en'));
-      if (chosen) u.voice = chosen;
-      u.lang = hasMl ? 'ml-IN' : 'en-US';
-      u.rate = 1.0;
-      u.onerror = () => {{ clearInterval(speakTimer); }};
-      u.onend = () => {{ clearInterval(speakTimer); }};
-      window.speechSynthesis.speak(u);
-      speakTimer = setInterval(() => {{
-        if (!window.speechSynthesis.speaking) {{ clearInterval(speakTimer); return; }}
-        window.speechSynthesis.resume();
-      }}, 4000);
+      setTimeout(() => {{
+        const u = new SpeechSynthesisUtterance(clean);
+        const voices = window.speechSynthesis.getVoices() || [];
+        const hasMl = /[\\u0D00-\\u0D7F]/.test(clean);
+        const chosen = voices.find(v => hasMl ? v.lang.toLowerCase().startsWith('ml') : v.lang.toLowerCase().startsWith('en'));
+        if (chosen) u.voice = chosen;
+        u.lang = hasMl ? 'ml-IN' : 'en-US';
+        u.rate = 1.0;
+        u.onerror = () => {{ clearInterval(speakTimer); }};
+        u.onend = () => {{ clearInterval(speakTimer); }};
+        window.speechSynthesis.speak(u);
+        speakTimer = setInterval(() => {{
+          if (!window.speechSynthesis.speaking) {{ clearInterval(speakTimer); return; }}
+          window.speechSynthesis.resume();
+        }}, 4000);
+      }}, 80);
     }}
     function getExtFromDataUrl(src) {{
       const m = /^data:image\\/([a-zA-Z0-9+.-]+);base64,/.exec(String(src || ''));
@@ -643,6 +717,71 @@ def ui():
       const dlHtml = imgSrc ? `<a class="dl-btn" href="${{imgSrc}}" download="amban-ai.${{getExtFromDataUrl(imgSrc)}}">⬇ Download</a>` : '';
       const prov = provider ? `<span>[${{escapeHtml(provider)}}]</span>` : '';
       return `${{html}}${{imgHtml}}<div class="ai-footer">${{prov}}${{dlHtml}}<button class="speak-btn" type="button" onclick="speakText(${{JSON.stringify(raw)}})">🔊 Speak</button></div>`;
+    }}
+    function renderUserBubble(el, msgObj) {{
+      el.className = 'msg user';
+      el.innerHTML = '';
+      if (msgObj.image_data) {{
+        const im = document.createElement('img');
+        im.src = msgObj.image_data;
+        el.appendChild(im);
+      }}
+      const t = document.createElement('div');
+      t.textContent = msgObj.content || '';
+      el.appendChild(t);
+      if (msgObj.id && currentConv) {{
+        const foot = document.createElement('div');
+        foot.className = 'user-footer';
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'edit-btn';
+        editBtn.textContent = '✎ Edit';
+        editBtn.onclick = () => startEditUserMsg(el, msgObj);
+        foot.appendChild(editBtn);
+        el.appendChild(foot);
+      }}
+    }}
+    function startEditUserMsg(el, msgObj) {{
+      el.innerHTML = '';
+      const ta = document.createElement('textarea');
+      ta.className = 'edit-box';
+      ta.value = msgObj.content || '';
+      el.appendChild(ta);
+      const foot = document.createElement('div');
+      foot.className = 'user-footer';
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'dl-btn';
+      saveBtn.textContent = 'Save & Resend';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'edit-btn';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.onclick = () => renderUserBubble(el, msgObj);
+      saveBtn.onclick = async () => {{
+        const updated = ta.value.trim();
+        if (!updated) return;
+        saveBtn.disabled = true;
+        saveBtn.textContent = 'Updating...';
+        try {{
+          const res = await fetch(`/api/convs/${{currentConv}}/msgs/${{msgObj.id}}`, {{
+            method: 'PUT',
+            headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{message: updated}})
+          }});
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || 'Edit failed');
+          await openConv(currentConv);
+          await loadConvs();
+        }} catch (err) {{
+          alert('Edit error: ' + err);
+          renderUserBubble(el, msgObj);
+        }}
+      }};
+      foot.appendChild(cancelBtn);
+      foot.appendChild(saveBtn);
+      el.appendChild(foot);
+      ta.focus();
     }}
     function compressDataUrl(dataUrl, maxW = 768, quality = 0.65) {{
       return new Promise(resolve => {{
@@ -689,8 +828,8 @@ def ui():
       const box = document.getElementById('msgs'); box.innerHTML = '';
       msgs.forEach(m => {{
         const d = document.createElement('div');
-        if (m.role === 'user') {{ d.className = 'msg user'; if (m.image_data) {{ const im = document.createElement('img'); im.src = m.image_data; d.appendChild(im); }} const t = document.createElement('div'); t.textContent = m.content || ''; d.appendChild(t); }}
-        else {{ d.className = 'msg ai'; d.innerHTML = renderAiHtml(m.content, m.provider, null); }}
+        if (m.role === 'user') {{ renderUserBubble(d, m); }}
+        else {{ d.className = 'msg ai'; d.innerHTML = renderAiHtml(m.content, m.provider, m.image_data || null); }}
         box.appendChild(d);
       }});
       box.scrollTop = box.scrollHeight; updateNewChatVisibility();
@@ -704,22 +843,20 @@ def ui():
       if (!text && !img) return;
       inp.value = ''; clearImage(); inp.disabled = true; sendBtn.disabled = true; hasMsgsInCurrent = true; updateNewChatVisibility();
       const box = document.getElementById('msgs');
-      const u = document.createElement('div'); u.className = 'msg user';
-      if (img) {{ const im = document.createElement('img'); im.src = img; u.appendChild(im); }}
-      const ut = document.createElement('div'); ut.textContent = text || '[Image]'; u.appendChild(ut); box.appendChild(u);
+      const u = document.createElement('div');
+      renderUserBubble(u, {{content: text || '[Image]', image_data: img}});
+      box.appendChild(u);
       const loader = document.createElement('div'); loader.className = 'msg ai'; loader.textContent = 'Thinking...'; box.appendChild(loader);
       try {{
-        if (!img && text.toLowerCase().startsWith('/img ')) {{
-          const r = await fetch('/api/generate-image', {{ method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{prompt: text.slice(5).trim()}}) }});
-          const d = await r.json();
-          if (!r.ok) throw new Error(d.detail || 'Image gen failed');
-          loader.innerHTML = renderAiHtml('Generated image:', d.provider, d.image_data);
+        let res = await postChatPayload({{conv_id: currentConv, message: text, image_data: img}});
+        if (res.status === 404 && currentConv) {{ currentConv = null; res = await postChatPayload({{conv_id: null, message: text, image_data: img}}); }}
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Error');
+        currentConv = data.conv_id || currentConv;
+        if (currentConv) {{
+          await openConv(currentConv);
         }} else {{
-          let res = await postChatPayload({{conv_id: currentConv, message: text, image_data: img}});
-          if (res.status === 404 && currentConv) {{ currentConv = null; res = await postChatPayload({{conv_id: null, message: text, image_data: img}}); }}
-          const data = await res.json();
-          currentConv = data.conv_id || currentConv;
-          loader.innerHTML = renderAiHtml(data.reply || data.detail || 'Error', data.provider, data.generated_image || null);
+          loader.innerHTML = renderAiHtml(data.reply || 'Done', data.provider, data.generated_image || null);
         }}
       }} catch (err) {{
         const msg = String(err || '');
@@ -756,12 +893,13 @@ def delete_conv(conv_id: str):
 def get_msgs(conv_id: str):
     conn = db()
     rows = conn.execute(
-        "SELECT role, content, provider, image_data FROM msgs WHERE conv_id = ? ORDER BY created_at ASC",
+        "SELECT id, role, content, provider, image_data FROM msgs WHERE conv_id = ? ORDER BY created_at ASC",
         (conv_id,),
     ).fetchall()
     conn.close()
     return [
         {
+            "id": _row_val(r, "id"),
             "role": _row_val(r, "role"),
             "content": _row_val(r, "content"),
             "provider": _row_val(r, "provider"),
@@ -771,6 +909,66 @@ def get_msgs(conv_id: str):
     ]
 
 
+@app.put("/api/convs/{conv_id}/msgs/{msg_id}")
+async def edit_msg(conv_id: str, msg_id: str, req: EditMsgIn):
+    new_text = (req.message or "").strip()
+    if not new_text:
+        raise HTTPException(400, "Message required")
+    conn = db()
+    target = conn.execute(
+        "SELECT id, role, image_data, created_at FROM msgs WHERE id = ? AND conv_id = ?",
+        (msg_id, conv_id),
+    ).fetchone()
+    if not target or _row_val(target, "role") != "user":
+        conn.close()
+        raise HTTPException(404, "User message not found")
+
+    target_ts = _row_val(target, "created_at")
+    img_data = _row_val(target, "image_data") or None
+
+    conn.execute("DELETE FROM msgs WHERE conv_id = ? AND created_at > ?", (conv_id, target_ts))
+    conn.execute("UPDATE msgs SET content = ? WHERE id = ?", (new_text, msg_id))
+
+    first_row = conn.execute(
+        "SELECT id FROM msgs WHERE conv_id = ? ORDER BY created_at ASC LIMIT 1",
+        (conv_id,),
+    ).fetchone()
+    if first_row and _row_val(first_row, "id") == msg_id:
+        conn.execute("UPDATE convs SET title = ? WHERE id = ?", (new_text[:35], conv_id))
+
+    img_prompt = wants_image_gen(new_text) if not img_data else None
+    if img_prompt:
+        try:
+            gen_img, provider = await generate_free_image(img_prompt)
+            reply = f"Generated: **{img_prompt}**"
+            conn.execute(
+                "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                (str(uuid.uuid4()), conv_id, reply, provider, gen_img, datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+            conn.close()
+            return {"ok": True, "conv_id": conv_id, "reply": reply, "provider": provider, "generated_image": gen_img}
+        except Exception as e:
+            conn.commit()
+            conn.close()
+            raise HTTPException(502, f"Image generation failed: {e}")
+
+    try:
+        reply, provider = await run_chat_turn(conn, conv_id, new_text, img_data)
+    except Exception as e:
+        conn.commit()
+        conn.close()
+        raise HTTPException(502, str(e))
+
+    conn.execute(
+        "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, NULL, ?)",
+        (str(uuid.uuid4()), conv_id, reply, provider, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "conv_id": conv_id, "reply": reply, "provider": provider}
+
+
 @app.post("/api/chat")
 async def chat(req: ChatIn):
     global CACHED_GROQ_MODEL
@@ -778,70 +976,43 @@ async def chat(req: ChatIn):
     now = datetime.now(timezone.utc).isoformat()
     save_memory_if_explicit(req.message)
 
-    img_prompt = wants_image_gen(req.message) if not req.image_data else None
-    if img_prompt:
-        try:
-            gen_img, provider = await generate_free_image(img_prompt)
-            return {"conv_id": req.conv_id, "reply": f"Generated: **{img_prompt}**", "provider": provider, "generated_image": gen_img}
-        except Exception as e:
-            raise HTTPException(502, f"Image generation failed: {e}")
-
     conn = db()
-    conv_id = req.conv_id
+    conv_id = req.conv_id or str(uuid.uuid4())
     title = (req.message or "Photo search")[:35]
-    if not conv_id:
-        conv_id = str(uuid.uuid4())
     conn.execute(
         "INSERT INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?) ON CONFLICT (id) DO NOTHING" if conn.is_pg else "INSERT OR IGNORE INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?)",
         (conv_id, title, now),
     )
-    row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
     conn.execute(
         "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'user', ?, NULL, ?, ?)",
         (str(uuid.uuid4()), conv_id, req.message, req.image_data, now),
     )
-    recent = conn.execute(
-        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 8",
-        (conv_id,),
-    ).fetchall()
-    hist = "\n".join(
-        f"{_row_val(r, 'role')}: {_row_val(r, 'content')}"
-        for r in reversed(recent)
-        if not looks_arabic_heavy(_row_val(r, "content") or "") and not looks_repeat_loop(_row_val(r, "content") or "")
-    )
-    clean_summary = sanitize_summary(_row_val(row, "summary", ""))
-    mem_text = get_memories()
 
-    live_ctx = []
-    if wants_web_search(req.message):
-        w = await fetch_weather_tvm()
-        if w:
-            live_ctx.append(w)
-        s = await fetch_ddg_search(req.message)
-        if s:
-            live_ctx.append(f"Web search:\n{s}")
+    img_prompt = wants_image_gen(req.message) if not req.image_data else None
+    if img_prompt:
+        try:
+            gen_img, provider = await generate_free_image(img_prompt)
+            reply = f"Generated: **{img_prompt}**"
+            conn.execute(
+                "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+                (str(uuid.uuid4()), conv_id, reply, provider, gen_img, datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+            conn.close()
+            return {"conv_id": conv_id, "reply": reply, "provider": provider, "generated_image": gen_img}
+        except Exception as e:
+            conn.commit()
+            conn.close()
+            raise HTTPException(502, f"Image generation failed: {e}")
 
-    prompt = (
-        (f"Memories:\n{mem_text}\n" if mem_text else "")
-        + (f"Summary: {clean_summary}\n" if clean_summary else "")
-        + (f"Live context:\n" + "\n".join(live_ctx) + "\n" if live_ctx else "")
-        + f"Recent:\n{hist}\nUser: {req.message or 'Identify and search everything visible in this image.'}"
-    )
-    ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
-    system_prompt = (
-        f"You are {APP_NAME}, a warm, human-like personal assistant and accurate exam mentor. "
-        f"Current time: {ist_now}. Location: Thiruvananthapuram, India. "
-        "For photos: extract visible text/OCR, identify objects accurately, never guess hidden facts. "
-        "For exams: give clear step-by-step reasoning, verify formulas, and mark uncertainty explicitly. "
-        "Reply in natural Malayalam, Manglish, or English. Use ``` code blocks for code."
-    )
     try:
-        reply, provider = await generate(prompt, system_prompt, req.image_data)
+        reply, provider = await run_chat_turn(conn, conv_id, req.message, req.image_data)
     except Exception as e:
         CACHED_GROQ_MODEL = None
         conn.commit()
         conn.close()
         raise HTTPException(502, str(e))
+
     conn.execute(
         "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, NULL, ?)",
         (str(uuid.uuid4()), conv_id, reply, provider, datetime.now(timezone.utc).isoformat()),
