@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -65,6 +66,10 @@ WEATHER_WORDS = (
     "humidity",
     "forecast",
 )
+NEWS_FEEDS = [
+    ("Onmanorama", "https://www.onmanorama.com/news/kerala.rss"),
+    ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+]
 
 CACHED_GEMINI_MODELS: list[str] = []
 CACHED_GEMINI_TS = 0.0
@@ -76,6 +81,8 @@ CLEANUP_INTERVAL_SEC = 6 * 3600
 
 WEATHER_CACHE: dict[str, tuple[float, str]] = {}
 WEATHER_CACHE_TTL_SEC = 300
+NEWS_CACHE: tuple[float, str] | None = None
+NEWS_CACHE_TTL_SEC = 300
 
 IMAGE_CACHE: dict[str, tuple[float, str, str]] = {}
 IMAGE_CACHE_TTL_SEC = 1800
@@ -237,6 +244,20 @@ class EditMsgIn(BaseModel):
 
 class ImgIn(BaseModel):
     prompt: str
+
+
+def normalize_query_typos(text: str) -> str:
+    s = (text or "").strip()
+    replacements = {
+        r"\bindean\b": "Indian",
+        r"\bleatast\b": "latest",
+        r"\banthanu\b": "what is",
+        r"\baranu\b": "who is",
+        r"\bpresedent\b": "president",
+    }
+    for pat, rep in replacements.items():
+        s = re.sub(pat, rep, s, flags=re.IGNORECASE)
+    return s
 
 
 def _is_chat_gemini_model(name: str) -> bool:
@@ -610,8 +631,13 @@ def parse_reminder_from_text(text: str) -> tuple[str, str] | None:
     return title[:160], due_iso
 
 
+def is_news_query(text: str) -> bool:
+    low = normalize_query_typos(text or "").lower()
+    return any(k in low for k in ("news", "latest", "headlines", "today", "vartha", "current affairs"))
+
+
 def wants_web_search(text: str) -> bool:
-    low = (text or "").lower()
+    low = normalize_query_typos(text or "").lower()
     keys = (
         "search",
         "latest",
@@ -621,7 +647,11 @@ def wants_web_search(text: str) -> bool:
         "today",
         "current",
         "who is",
-        "what happened",
+        "what is",
+        "president",
+        "prime minister",
+        "chief minister",
+        "governor",
         "exam date",
         "notification",
         "syllabus",
@@ -629,8 +659,61 @@ def wants_web_search(text: str) -> bool:
     return any(k in low for k in keys)
 
 
+async def fetch_rss_news(limit: int = 6) -> str:
+    global NEWS_CACHE
+    now = time.monotonic()
+    if NEWS_CACHE and (now - NEWS_CACHE[0]) < NEWS_CACHE_TTL_SEC:
+        return NEWS_CACHE[1]
+    client = get_http()
+    items: list[str] = []
+    for source, url in NEWS_FEEDS:
+        try:
+            r = await client.get(url, timeout=4.5)
+            r.raise_for_status()
+            root = ET.fromstring(r.text)
+            for item in root.findall(".//item")[:limit]:
+                title = (item.findtext("title") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                if title:
+                    items.append(f"[{source}] {title}" + (f" ({pub[:16]})" if pub else ""))
+        except Exception:
+            continue
+    out = "\n".join(items[:10])
+    if out:
+        NEWS_CACHE = (now, out)
+    return out
+
+
+async def fetch_wiki_summary(query: str) -> str:
+    norm = normalize_query_typos(query)
+    low = norm.lower()
+    if "president" in low and "india" in low:
+        wiki_title = "President_of_India"
+    elif "prime minister" in low and "india" in low:
+        wiki_title = "Prime_Minister_of_India"
+    elif "chief minister" in low and "kerala" in low:
+        wiki_title = "Chief_Minister_of_Kerala"
+    else:
+        wiki_title = quote(norm[:120])
+    client = get_http()
+    try:
+        r = await client.get(
+            f"https://en.wikipedia.org/api/rest_v1/page/summary/{wiki_title}",
+            headers={"User-Agent": "AMBAN-AI/1.0"},
+            timeout=4.0,
+        )
+        if r.status_code != 200:
+            return ""
+        data = r.json()
+        extract = (data.get("extract") or "").strip()
+        title = (data.get("title") or "").strip()
+        return f"Wikipedia ({title}): {extract[:550]}" if extract else ""
+    except Exception:
+        return ""
+
+
 async def fetch_ddg_search(query: str) -> str:
-    q = (query or "").strip()
+    q = normalize_query_typos(query).strip()
     if not q:
         return ""
     client = get_http()
@@ -950,14 +1033,16 @@ def build_system_prompt() -> str:
     return (
         f"You are {APP_NAME}, an accurate exam-prep, coding, and bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
-        "Rules: 1) Never fabricate PIN codes, routes, prices, weather, or live facts. "
-        "2) Put URLs on their own line without backticks or quotes so they stay tappable. "
-        "3) Put code inside triple backticks ```lang ... ``` cleanly. "
-        "4) Reply in natural Malayalam, Manglish, or English with zero filler."
+        "Rules: 1) When Live context has RSS news, Wikipedia, or search results, answer directly from them with sources/dates; do not refuse. "
+        "2) Never invent fake PIN codes, routes, prices, or weather. "
+        "3) Put URLs on their own line without backticks or quotes so they stay tappable. "
+        "4) Put code inside triple backticks ```lang ... ``` cleanly. "
+        "5) Reply in natural Malayalam, Manglish, or English with zero filler."
     )
 
 
 async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_data: str | None) -> tuple[str, str]:
+    normalized_msg = normalize_query_typos(user_message or "")
     summary = ""
     recent = []
     try:
@@ -972,21 +1057,21 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
         recent = []
 
     live_ctx = []
-    pins = PIN_RE.findall(user_message or "")
+    pins = PIN_RE.findall(normalized_msg)
     if pins:
         live_ctx.append(await fetch_pincode_info(pins[0]))
-    elif any(k in (user_message or "").lower() for k in ("pin code", "pincode", "post office")):
-        m_po = re.search(r"(?:pin\s*code|pincode|post\s*office)\s*(?:of|for)?\s*([a-zA-Z\s]{3,40})", user_message, re.IGNORECASE)
+    elif any(k in normalized_msg.lower() for k in ("pin code", "pincode", "post office")):
+        m_po = re.search(r"(?:pin\s*code|pincode|post\s*office)\s*(?:of|for)?\s*([a-zA-Z\s]{3,40})", normalized_msg, re.IGNORECASE)
         if m_po:
             po_info = await fetch_postoffice_by_name(m_po.group(1))
             if po_info:
                 live_ctx.append(po_info)
 
-    route_pair = parse_route_query(user_message or "")
+    route_pair = parse_route_query(normalized_msg)
     if route_pair:
         live_ctx.append(await fetch_route_info(route_pair[0], route_pair[1]))
 
-    rem = parse_reminder_from_text(user_message or "")
+    rem = parse_reminder_from_text(normalized_msg)
     if rem:
         title, due_iso = rem
         try:
@@ -999,10 +1084,20 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
             pass
         live_ctx.append(f"Saved alarm/task: {title}" + (f" at {due_iso}" if due_iso else ""))
 
-    if wants_web_search(user_message or "") and not live_ctx:
-        ddg = await fetch_ddg_search(user_message)
-        if ddg:
-            live_ctx.append(f"Web snippet: {ddg}")
+    if is_news_query(normalized_msg):
+        rss_txt = await fetch_rss_news(limit=6)
+        if rss_txt:
+            live_ctx.append("Live RSS Headlines:\n" + rss_txt)
+
+    if wants_web_search(normalized_msg):
+        wiki_txt, ddg_txt = await asyncio.gather(
+            fetch_wiki_summary(normalized_msg),
+            fetch_ddg_search(normalized_msg),
+        )
+        if wiki_txt:
+            live_ctx.append(wiki_txt)
+        if ddg_txt:
+            live_ctx.append(f"Web snippet: {ddg_txt}")
 
     memories = get_memories()
     hist_txt = "\n".join(f"{_row_val(m, 'role')}: {_row_val(m, 'content')[:320]}" for m in recent)
@@ -1012,10 +1107,10 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
     if summary:
         prompt_parts.append("Summary:\n" + summary)
     if live_ctx:
-        prompt_parts.append("Live context:\n" + "\n".join(live_ctx))
+        prompt_parts.append("Live context:\n" + "\n\n".join(live_ctx))
     if hist_txt:
         prompt_parts.append("Recent chat:\n" + hist_txt)
-    prompt_parts.append("User: " + (user_message or "(image)"))
+    prompt_parts.append("User: " + (normalized_msg or "(image)"))
 
     return await generate("\n\n".join(prompt_parts), build_system_prompt(), image_data=image_data)
 
@@ -1033,12 +1128,13 @@ def healthz():
 
 @app.post("/api/models/reset")
 def reset_models():
-    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS, CACHED_GROQ_MODEL, CACHED_GROQ_MODELS_LIST, CACHED_GROQ_TS
+    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS, CACHED_GROQ_MODEL, CACHED_GROQ_MODELS_LIST, CACHED_GROQ_TS, NEWS_CACHE
     CACHED_GEMINI_MODELS = []
     CACHED_GEMINI_TS = 0.0
     CACHED_GROQ_MODEL = None
     CACHED_GROQ_MODELS_LIST = []
     CACHED_GROQ_TS = 0.0
+    NEWS_CACHE = None
     WEATHER_CACHE.clear()
     return {"ok": True}
 
