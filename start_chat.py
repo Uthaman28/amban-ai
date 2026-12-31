@@ -254,6 +254,7 @@ def normalize_query_typos(text: str) -> str:
         r"\banthanu\b": "what is",
         r"\baranu\b": "who is",
         r"\bpresedent\b": "president",
+        r"\bavathi\b": "holiday",
     }
     for pat, rep in replacements.items():
         s = re.sub(pat, rep, s, flags=re.IGNORECASE)
@@ -633,7 +634,7 @@ def parse_reminder_from_text(text: str) -> tuple[str, str] | None:
 
 def is_news_query(text: str) -> bool:
     low = normalize_query_typos(text or "").lower()
-    return any(k in low for k in ("news", "latest", "headlines", "today", "vartha", "current affairs"))
+    return any(k in low for k in ("news", "latest", "headlines", "today", "vartha", "current affairs", "holiday"))
 
 
 def wants_web_search(text: str) -> bool:
@@ -652,6 +653,8 @@ def wants_web_search(text: str) -> bool:
         "prime minister",
         "chief minister",
         "governor",
+        "holiday",
+        "college",
         "exam date",
         "notification",
         "syllabus",
@@ -682,6 +685,27 @@ async def fetch_rss_news(limit: int = 6) -> str:
     if out:
         NEWS_CACHE = (now, out)
     return out
+
+
+async def fetch_google_news_search(query: str, limit: int = 5) -> str:
+    norm = normalize_query_typos(query)
+    q = quote(f"{norm} Kerala" if "kerala" not in norm.lower() else norm)
+    url = f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
+    client = get_http()
+    try:
+        r = await client.get(url, timeout=5.0)
+        r.raise_for_status()
+        root = ET.fromstring(r.text)
+        lines = []
+        for item in root.findall(".//item")[:limit]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub = (item.findtext("pubDate") or "").strip()
+            if title:
+                lines.append(f"- {title} ({pub[:16]}) {link}".strip())
+        return "\n".join(lines)
+    except Exception:
+        return ""
 
 
 async def fetch_wiki_summary(query: str) -> str:
@@ -1033,7 +1057,7 @@ def build_system_prompt() -> str:
     return (
         f"You are {APP_NAME}, an accurate exam-prep, coding, and bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
-        "Rules: 1) When Live context has RSS news, Wikipedia, or search results, answer directly from them with sources/dates; do not refuse. "
+        "Rules: 1) When Live context has RSS news, Google News, Wikipedia, or search results, answer directly from them with sources/dates; do not refuse. "
         "2) Never invent fake PIN codes, routes, prices, or weather. "
         "3) Put URLs on their own line without backticks or quotes so they stay tappable. "
         "4) Put code inside triple backticks ```lang ... ``` cleanly. "
@@ -1090,12 +1114,15 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
             live_ctx.append("Live RSS Headlines:\n" + rss_txt)
 
     if wants_web_search(normalized_msg):
-        wiki_txt, ddg_txt = await asyncio.gather(
+        wiki_txt, gnews_txt, ddg_txt = await asyncio.gather(
             fetch_wiki_summary(normalized_msg),
+            fetch_google_news_search(normalized_msg, limit=5),
             fetch_ddg_search(normalized_msg),
         )
         if wiki_txt:
             live_ctx.append(wiki_txt)
+        if gnews_txt:
+            live_ctx.append("Google News Search:\n" + gnews_txt)
         if ddg_txt:
             live_ctx.append(f"Web snippet: {ddg_txt}")
 
@@ -1510,7 +1537,7 @@ WEB_HTML = """<!doctype html>
       <button type="button" class="btn" onclick="document.getElementById('camFile').click()" title="Camera">📷</button>
       <button type="button" class="btn" id="micBtn" onclick="toggleMic()" title="Voice">🎤</button>
       <input id="inp" placeholder="Weather, PIN, route, alarm, or /img ..." />
-      <button class="btn primary" type="submit">Send</button>
+      <button class="btn primary" id="sendBtn" type="submit">Send</button>
     </form>
   </main>
 
@@ -1526,25 +1553,30 @@ WEB_HTML = """<!doctype html>
   </div>
 
   <script>
-    let convId=null, rec=null, listening=false, pendingImg=null, lastUserText='', lastUserImg=null;
+    let convId=null, rec=null, listening=false, pendingImg=null, lastUserText='', lastUserImg=null, busy=false;
     if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
-    function setBusy(on){document.body.classList.toggle('busy',on);document.getElementById('statusPill').textContent=on?'THINKING':'LIVE';}
+    function setBusy(on){busy=on;document.body.classList.toggle('busy',on);document.getElementById('statusPill').textContent=on?'THINKING':'LIVE';const sb=document.getElementById('sendBtn');if(sb)sb.disabled=on;}
     function copyLink(){navigator.clipboard?.writeText(location.href);}
     function copyText(txt,btn){navigator.clipboard?.writeText(txt);if(btn){const old=btn.textContent;btn.textContent='Copied!';setTimeout(()=>btn.textContent=old,1200);}}
     function speak(t){if(!('speechSynthesis' in window))return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(String(t||'').slice(0,600));u.lang=/[\\u0D00-\\u0D7F]/.test(t)?'ml-IN':'en-US';speechSynthesis.speak(u);}
     async function safeJson(r){const txt=await r.text();try{return JSON.parse(txt);}catch{return {detail:txt||('HTTP '+r.status)};}}
-    function appendLinkedText(parent, text){
-      const urlRe=/(https?:\\/\\/[^\\s`"'<>]+)/g;
+    function appendFormattedText(parent, text){
+      const tokenRe=/(\\*\\*[^*]+\\*\\*|https?:\\/\\/[^\\s`"'<>]+)/g;
       let last=0, m;
-      while((m=urlRe.exec(text))!==null){
+      while((m=tokenRe.exec(text))!==null){
         if(m.index>last) parent.appendChild(document.createTextNode(text.slice(last,m.index)));
-        let rawUrl=m[1], trail='';
-        while(/[.,;:!?)]$/.test(rawUrl)){trail=rawUrl.slice(-1)+trail;rawUrl=rawUrl.slice(0,-1);}
-        const a=document.createElement('a');
-        a.href=rawUrl;a.target='_blank';a.rel='noopener noreferrer';a.textContent=rawUrl;
-        parent.appendChild(a);
-        if(trail) parent.appendChild(document.createTextNode(trail));
-        last=m.index+m[0].length;
+        const tok=m[0];
+        if(tok.startsWith('**')&&tok.endsWith('**')){
+          const st=document.createElement('strong');st.textContent=tok.slice(2,-2);parent.appendChild(st);
+        }else{
+          let rawUrl=tok, trail='';
+          while(/[.,;:!?)]$/.test(rawUrl)){trail=rawUrl.slice(-1)+trail;rawUrl=rawUrl.slice(0,-1);}
+          const a=document.createElement('a');
+          a.href=rawUrl;a.target='_blank';a.rel='noopener noreferrer';a.textContent=rawUrl;
+          parent.appendChild(a);
+          if(trail) parent.appendChild(document.createTextNode(trail));
+        }
+        last=m.index+tok.length;
       }
       if(last<text.length) parent.appendChild(document.createTextNode(text.slice(last)));
     }
@@ -1553,7 +1585,7 @@ WEB_HTML = """<!doctype html>
       const fenceRe=/```([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)```/g;
       let last=0, m;
       while((m=fenceRe.exec(txt))!==null){
-        if(m.index>last) appendLinkedText(container, txt.slice(last,m.index));
+        if(m.index>last) appendFormattedText(container, txt.slice(last,m.index));
         const lang=(m[1]||'code').trim();
         const codeStr=m[2].replace(/\\n$/,'');
         const wrap=document.createElement('div');wrap.className='code-wrap';
@@ -1567,16 +1599,17 @@ WEB_HTML = """<!doctype html>
         container.appendChild(wrap);
         last=m.index+m[0].length;
       }
-      if(last<txt.length) appendLinkedText(container, txt.slice(last));
+      if(last<txt.length) appendFormattedText(container, txt.slice(last));
     }
     function onPickImg(e){const f=e.target.files?.[0];if(!f)return;const rd=new FileReader();rd.onload=()=>{pendingImg=rd.result;document.getElementById('previewImg').src=pendingImg;document.getElementById('previewBar').style.display='flex';};rd.readAsDataURL(f);}
     function clearPendingImg(){pendingImg=null;document.getElementById('imgFile').value='';document.getElementById('camFile').value='';document.getElementById('previewBar').style.display='none';}
     function openStudio(){document.getElementById('studioModal').classList.add('open');}
     function closeStudio(){document.getElementById('studioModal').classList.remove('open');}
-    async function runStudio(){const p=document.getElementById('studioPrompt').value.trim();if(!p)return;closeStudio();setBusy(true);const w=renderMsg({role:'assistant',content:'Generating image...'});try{const r=await fetch('/api/generate-image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});const d=await safeJson(r);if(!r.ok)throw new Error(d.detail||'Failed');w.remove();renderMsg({role:'assistant',content:'Generated: '+p,image_data:d.image_data});}catch(err){w.remove();renderMsg({role:'assistant',content:'Error: '+err.message,isError:true});}finally{setBusy(false);}}
+    async function runStudio(){if(busy)return;const p=document.getElementById('studioPrompt').value.trim();if(!p)return;closeStudio();setBusy(true);const w=renderMsg({role:'assistant',content:'Generating image...'});try{const r=await fetch('/api/generate-image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});const d=await safeJson(r);if(!r.ok)throw new Error(d.detail||'Failed');w.remove();renderMsg({role:'assistant',content:'Generated: '+p,image_data:d.image_data});}catch(err){w.remove();renderMsg({role:'assistant',content:'Error: '+err.message,isError:true});}finally{setBusy(false);}}
     async function loadConvs(){try{const r=await fetch('/api/convs');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');const sp=document.createElement('span');sp.textContent=c.title||'Chat';sp.style.flex='1';sp.onclick=()=>openConv(c.id);const del=document.createElement('button');del.className='del';del.textContent='✕';del.onclick=async ev=>{ev.stopPropagation();await fetch('/api/convs/'+c.id,{method:'DELETE'});if(convId===c.id)newConv();loadConvs();};d.append(sp,del);el.appendChild(d);});}catch{}}
     async function loadTasks(){try{const r=await fetch('/api/tasks');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('taskList');el.innerHTML='';arr.forEach(t=>{const d=document.createElement('div');d.className='conv';d.textContent=(t.due_at?new Date(t.due_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' ':'')+t.title;d.onclick=async()=>{await fetch('/api/tasks/'+t.id,{method:'DELETE'});loadTasks();};el.appendChild(d);});}catch{}}
     async function retryLast(targetCard){
+      if(busy)return;
       if(!lastUserText && !lastUserImg && !convId)return;
       setBusy(true);
       const w=renderMsg({role:'assistant',content:'Retrying...'});
@@ -1599,6 +1632,7 @@ WEB_HTML = """<!doctype html>
       }finally{setBusy(false);}
     }
     function renderMsg(m){
+      if(m.id){const existing=document.querySelector(`.msg[data-msg-id="${CSS.escape(m.id)}"]`);if(existing)return existing;}
       const isErr=!!m.isError||(m.role==='assistant'&&String(m.content||'').startsWith('Error:'));
       const d=document.createElement('div');
       d.className='msg '+m.role+(isErr?' error':'');
@@ -1610,7 +1644,7 @@ WEB_HTML = """<!doctype html>
       if(m.role==='user'&&m.id){
         const a=document.createElement('div');a.className='acts';
         const e=document.createElement('button');e.className='btn';e.textContent='Edit';
-        e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;setBusy(true);try{const r=await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});const dta=await safeJson(r);if(!r.ok)throw new Error(dta.detail||'Edit failed');openConv(convId);}catch(err){alert(err.message);}finally{setBusy(false);}};
+        e.onclick=async()=>{if(busy)return;const nv=prompt('Edit:',m.content);if(!nv)return;setBusy(true);try{const r=await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});const dta=await safeJson(r);if(!r.ok)throw new Error(dta.detail||'Edit failed');openConv(convId);}catch(err){alert(err.message);}finally{setBusy(false);}};
         a.appendChild(e);d.appendChild(a);
       }
       if(m.role==='assistant'&&m.content){
@@ -1631,6 +1665,7 @@ WEB_HTML = """<!doctype html>
     function newConv(){convId=null;lastUserText='';lastUserImg=null;clearPendingImg();document.getElementById('msgs').innerHTML='';loadConvs();}
     async function sendMsg(e){
       e.preventDefault();
+      if(busy)return;
       const inp=document.getElementById('inp');
       const msg=inp.value.trim();
       if(!msg&&!pendingImg)return;
