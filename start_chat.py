@@ -29,19 +29,27 @@ except Exception:
 BASE_DIR = Path(__file__).parent
 ENV_PATH = BASE_DIR / ".env"
 
+
+def clean_secret(val: str | None) -> str:
+    s = (val or "").strip()
+    if len(s) >= 2 and ((s[0] == s[-1] == '"') or (s[0] == s[-1] == "'")):
+        s = s[1:-1].strip()
+    return re.sub(r"[\r\n\t]+", "", s).strip()
+
+
 if ENV_PATH.exists():
     for line in ENV_PATH.read_text(encoding="utf-8").splitlines():
         if "=" in line and not line.strip().startswith("#"):
             k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
+            os.environ.setdefault(k.strip(), clean_secret(v))
 
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_URL = clean_secret(os.getenv("DATABASE_URL"))
 USE_PG = bool(DATABASE_URL and psycopg is not None)
-DB_PATH = Path(os.getenv("DB_PATH", str(BASE_DIR / "bridgechat.db")))
-RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "2"))
-HF_TOKEN = os.getenv("HF_TOKEN", "").strip()
-HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell").strip()
-POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
+DB_PATH = Path(clean_secret(os.getenv("DB_PATH")) or str(BASE_DIR / "bridgechat.db"))
+RETENTION_DAYS = int(clean_secret(os.getenv("RETENTION_DAYS")) or "2")
+HF_TOKEN = clean_secret(os.getenv("HF_TOKEN"))
+HF_IMAGE_MODEL = clean_secret(os.getenv("HF_IMAGE_MODEL")) or "black-forest-labs/FLUX.1-schnell"
+POLLINATIONS_KEY = clean_secret(os.getenv("POLLINATIONS_API_KEY"))
 APP_NAME = "AMBAN.AI"
 
 BLOCKED_GEMINI = ("tts", "audio", "imagen", "veo", "embedding", "live", "native-audio")
@@ -79,14 +87,19 @@ REPEAT_LOOP_RE = re.compile(r"(.{2,12})\1{4,}")
 PIN_RE = re.compile(r"\b([1-9][0-9]{5})\b")
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global HTTP_CLIENT
-    HTTP_CLIENT = httpx.AsyncClient(
+def build_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
         timeout=httpx.Timeout(25.0, connect=5.0),
         limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
         follow_redirects=True,
+        trust_env=False,
     )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global HTTP_CLIENT
+    HTTP_CLIENT = build_http_client()
     try:
         yield
     finally:
@@ -107,7 +120,7 @@ app.add_middleware(
 
 def get_http() -> httpx.AsyncClient:
     if HTTP_CLIENT is None:
-        return httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0), follow_redirects=True)
+        return build_http_client()
     return HTTP_CLIENT
 
 
@@ -379,7 +392,7 @@ async def geocode_weather_place(place: str) -> tuple[float, float, str] | None:
     client = get_http()
     try:
         r = await client.get(
-            "[https://geocoding-api.open-meteo.com/v1/search](https://geocoding-api.open-meteo.com/v1/search)",
+            "https://geocoding-api.open-meteo.com/v1/search",
             params={"name": place, "count": 1, "language": "en", "format": "json"},
             timeout=5.0,
         )
@@ -397,7 +410,7 @@ async def geocode_weather_place(place: str) -> tuple[float, float, str] | None:
 async def fetch_wttr_backup(place: str) -> str | None:
     client = get_http()
     try:
-        r = await client.get(f"[https://wttr.in/](https://wttr.in/){quote(place)}?format=j1", timeout=6.0)
+        r = await client.get(f"https://wttr.in/{quote(place)}?format=j1", timeout=6.0)
         r.raise_for_status()
         cur = ((r.json().get("current_condition") or [{}])[0])
         if "temp_C" not in cur:
@@ -429,7 +442,7 @@ async def get_direct_weather_reply(user_message: str) -> str:
         client = get_http()
         try:
             r = await client.get(
-                "[https://api.open-meteo.com/v1/forecast](https://api.open-meteo.com/v1/forecast)",
+                "https://api.open-meteo.com/v1/forecast",
                 params={
                     "latitude": lat,
                     "longitude": lon,
@@ -466,7 +479,7 @@ async def get_direct_weather_reply(user_message: str) -> str:
 async def fetch_pincode_info(pin: str) -> str:
     client = get_http()
     try:
-        r = await client.get(f"[https://api.postalpincode.in/pincode/](https://api.postalpincode.in/pincode/){pin}", timeout=4.5)
+        r = await client.get(f"https://api.postalpincode.in/pincode/{pin}", timeout=4.5)
         r.raise_for_status()
         data = r.json() or []
         if not data or data[0].get("Status") != "Success":
@@ -486,7 +499,7 @@ async def fetch_postoffice_by_name(place: str) -> str:
         return ""
     client = get_http()
     try:
-        r = await client.get(f"[https://api.postalpincode.in/postoffice/](https://api.postalpincode.in/postoffice/){quote(q)}", timeout=4.5)
+        r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}", timeout=4.5)
         r.raise_for_status()
         data = r.json() or []
         if not data or data[0].get("Status") != "Success":
@@ -525,7 +538,7 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
     client = get_http()
     try:
         r = await client.get(
-            "[https://nominatim.openstreetmap.org/search](https://nominatim.openstreetmap.org/search)",
+            "https://nominatim.openstreetmap.org/search",
             params={"q": query, "format": "json", "limit": 1},
             headers={"User-Agent": "AMBAN-AI/1.0"},
             timeout=4.0,
@@ -543,15 +556,15 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
 async def fetch_route_info(orig: str, dest: str) -> str:
     g1, g2 = await asyncio.gather(geocode_place(orig), geocode_place(dest))
     if not g1 or not g2:
-        maps_fallback = f"[https://www.google.com/maps/dir/?api=1&origin=](https://www.google.com/maps/dir/?api=1&origin=){quote(orig)}&destination={quote(dest)}&travelmode=driving"
+        maps_fallback = f"https://www.google.com/maps/dir/?api=1&origin={quote(orig)}&destination={quote(dest)}&travelmode=driving"
         return f"Verified Route: unavailable. Open Google Maps: {maps_fallback}"
     lat1, lon1, name1 = g1
     lat2, lon2, name2 = g2
-    maps_url = f"[https://www.google.com/maps/dir/?api=1&origin=](https://www.google.com/maps/dir/?api=1&origin=){quote(name1)}&destination={quote(name2)}&travelmode=driving"
+    maps_url = f"https://www.google.com/maps/dir/?api=1&origin={quote(name1)}&destination={quote(name2)}&travelmode=driving"
     client = get_http()
     try:
         r = await client.get(
-            f"[https://router.project-osrm.org/route/v1/driving/](https://router.project-osrm.org/route/v1/driving/){lon1},{lat1};{lon2},{lat2}",
+            f"https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}",
             params={"overview": "false"},
             timeout=5.0,
         )
@@ -621,7 +634,7 @@ async def fetch_ddg_search(query: str) -> str:
     client = get_http()
     try:
         r = await client.get(
-            "[https://api.duckduckgo.com/](https://api.duckduckgo.com/)",
+            "https://api.duckduckgo.com/",
             params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=3.5,
@@ -642,7 +655,7 @@ async def fetch_ddg_search(query: str) -> str:
 async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[str]:
     global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS
     now = time.monotonic()
-    forced = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/")
+    forced = clean_secret(os.getenv("GEMINI_MODEL")).removeprefix("models/")
     defaults = [
         "gemini-2.5-flash",
         "gemini-2.0-flash",
@@ -653,7 +666,11 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
         client = get_http()
         discovered: list[str] = []
         try:
-            r = await client.get(f"[https://generativelanguage.googleapis.com/v1beta/models?key=](https://generativelanguage.googleapis.com/v1beta/models?key=){key}", timeout=4.5)
+            r = await client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": key},
+                timeout=4.5,
+            )
             r.raise_for_status()
             models = r.json().get("models", [])
             discovered = [
@@ -684,7 +701,7 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
 
 async def pick_groq_models(key: str) -> list[str]:
     global CACHED_GROQ_MODEL
-    forced = os.getenv("GROQ_MODEL", "").strip()
+    forced = clean_secret(os.getenv("GROQ_MODEL"))
     models: list[str] = []
     if forced and "gemma2" not in forced:
         models.append(forced)
@@ -697,7 +714,7 @@ async def pick_groq_models(key: str) -> list[str]:
 
 
 async def ask_gemini(prompt: str, system: str, image_data: str | None = None) -> tuple[str, str]:
-    key = os.getenv("GEMINI_API_KEY", "").strip()
+    key = clean_secret(os.getenv("GEMINI_API_KEY"))
     if not key:
         raise RuntimeError("Missing GEMINI_API_KEY")
     candidates = await get_gemini_candidates(key)
@@ -713,11 +730,12 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     client = get_http()
     last_err = ""
     for idx, model in enumerate(candidates):
+        model = clean_secret(model).removeprefix("models/")
         if not _is_chat_gemini_model(model):
             continue
-        url = f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model}:generateContent?key={key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            r = await client.post(url, json=payload, timeout=22.0)
+            r = await client.post(url, params={"key": key}, json=payload, timeout=22.0)
             if r.status_code in (400, 404, 429, 503):
                 last_err = f"{model}: HTTP {r.status_code}"
                 if r.status_code == 404 and idx == 0:
@@ -744,17 +762,19 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[s
     global CACHED_GROQ_MODEL
     if has_image:
         raise RuntimeError("Groq text fallback skipped for image input")
-    key = os.getenv("GROQ_API_KEY", "").strip()
+    key = clean_secret(os.getenv("GROQ_API_KEY"))
     if not key:
         raise RuntimeError("Missing GROQ_API_KEY")
     models = await pick_groq_models(key)
     client = get_http()
     last_err = ""
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     for model in models:
+        model = clean_secret(model)
         try:
             r = await client.post(
-                "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
-                headers={"Authorization": f"Bearer {key}"},
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
                 json={
                     "model": model,
                     "temperature": 0.25,
@@ -799,7 +819,7 @@ async def generate_hf_image(prompt: str) -> tuple[str, str]:
         raise RuntimeError("Missing HF_TOKEN")
     client = get_http()
     headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
-    url = f"[https://router.huggingface.co/hf-inference/models/](https://router.huggingface.co/hf-inference/models/){HF_IMAGE_MODEL}"
+    url = f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}"
     r = await client.post(url, headers=headers, json={"inputs": prompt}, timeout=28.0)
     r.raise_for_status()
     ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
@@ -826,8 +846,8 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
 
     encoded = quote(refined[:300])
     endpoints = [
-        f"[https://gen.pollinations.ai/image/](https://gen.pollinations.ai/image/){encoded}?model=flux&width=768&height=768&nologo=true",
-        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}?model=flux&width=768&height=768&nologo=true",
+        f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=768&height=768&nologo=true",
+        f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=768&height=768&nologo=true",
     ]
     headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
     client = get_http()
@@ -948,7 +968,13 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True, "app": APP_NAME, "db": "pg" if USE_PG else "sqlite"}
+    return {
+        "ok": True,
+        "app": APP_NAME,
+        "db": "pg" if USE_PG else "sqlite",
+        "has_gemini": bool(clean_secret(os.getenv("GEMINI_API_KEY"))),
+        "has_groq": bool(clean_secret(os.getenv("GROQ_API_KEY"))),
+    }
 
 
 @app.post("/api/models/reset")
@@ -985,7 +1011,7 @@ def service_worker():
 @app.get("/icon.svg")
 def icon_svg():
     svg = (
-        '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 128 128">'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
         '<rect width="128" height="128" rx="28" fill="#070b14"/>'
         '<circle cx="64" cy="64" r="36" fill="#10b981"/>'
         '<text x="64" y="74" text-anchor="middle" font-size="34" font-family="sans-serif" font-weight="800" fill="#03130e">AI</text>'
