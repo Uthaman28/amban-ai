@@ -44,11 +44,17 @@ HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
 POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 APP_NAME = "AMBAN.AI"
 
+BLOCKED_GEMINI = ("tts", "audio", "imagen", "veo", "embedding", "live", "native-audio")
+GROQ_SAFE_MODELS = ("llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it")
+
 CACHED_GEMINI_MODELS: list[str] = []
 CACHED_GEMINI_TS = 0.0
 CACHED_GROQ_MODEL: str | None = None
 LAST_CLEANUP_TS = 0.0
 CLEANUP_INTERVAL_SEC = 6 * 3600
+
+WEATHER_CACHE: tuple[float, str] | None = None
+WEATHER_CACHE_TTL_SEC = 600
 
 IMAGE_CACHE: dict[str, tuple[float, str, str]] = {}
 IMAGE_CACHE_TTL_SEC = 1800
@@ -66,7 +72,7 @@ PIN_RE = re.compile(r"\b([1-9][0-9]{5})\b")
 async def lifespan(app: FastAPI):
     global HTTP_CLIENT
     HTTP_CLIENT = httpx.AsyncClient(
-        timeout=httpx.Timeout(12.0, connect=3.0),
+        timeout=httpx.Timeout(14.0, connect=4.0),
         limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
         follow_redirects=True,
     )
@@ -90,7 +96,7 @@ app.add_middleware(
 
 def get_http() -> httpx.AsyncClient:
     if HTTP_CLIENT is None:
-        return httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=3.0), follow_redirects=True)
+        return httpx.AsyncClient(timeout=httpx.Timeout(14.0, connect=4.0), follow_redirects=True)
     return HTTP_CLIENT
 
 
@@ -205,6 +211,11 @@ class EditMsgIn(BaseModel):
 
 class ImgIn(BaseModel):
     prompt: str
+
+
+def _is_chat_gemini_model(name: str) -> bool:
+    low = (name or "").lower()
+    return bool(low) and not any(b in low for b in BLOCKED_GEMINI)
 
 
 def parse_data_url(data_url: str | None):
@@ -340,6 +351,10 @@ def weather_desc(code) -> str:
 
 
 async def fetch_weather_tvm() -> str:
+    global WEATHER_CACHE
+    now = time.monotonic()
+    if WEATHER_CACHE and (now - WEATHER_CACHE[0]) < WEATHER_CACHE_TTL_SEC:
+        return WEATHER_CACHE[1]
     client = get_http()
     try:
         r = await client.get(
@@ -350,24 +365,26 @@ async def fetch_weather_tvm() -> str:
                 "current": "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m",
                 "timezone": "Asia/Kolkata",
             },
-            timeout=3.5,
+            timeout=6.0,
         )
         r.raise_for_status()
         cur = r.json().get("current") or {}
         desc = weather_desc(cur.get("weather_code"))
-        return (
+        info = (
             f"Verified TVM Weather: {desc}, temp={cur.get('temperature_2m')}C, "
             f"humidity={cur.get('relative_humidity_2m')}%, rain={cur.get('precipitation')}mm, "
             f"wind={cur.get('wind_speed_10m')} km/h"
         )
+        WEATHER_CACHE = (now, info)
+        return info
     except Exception:
-        return ""
+        return WEATHER_CACHE[1] if WEATHER_CACHE else ""
 
 
 async def fetch_pincode_info(pin: str) -> str:
     client = get_http()
     try:
-        r = await client.get(f"https://api.postalpincode.in/pincode/{pin}", timeout=4.0)
+        r = await client.get(f"https://api.postalpincode.in/pincode/{pin}", timeout=4.5)
         r.raise_for_status()
         data = r.json() or []
         if not data or data[0].get("Status") != "Success":
@@ -387,7 +404,7 @@ async def fetch_postoffice_by_name(place: str) -> str:
         return ""
     client = get_http()
     try:
-        r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}", timeout=4.0)
+        r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}", timeout=4.5)
         r.raise_for_status()
         data = r.json() or []
         if not data or data[0].get("Status") != "Success":
@@ -429,7 +446,7 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
             "https://nominatim.openstreetmap.org/search",
             params={"q": query, "format": "json", "limit": 1},
             headers={"User-Agent": "AMBAN-AI/1.0"},
-            timeout=3.5,
+            timeout=4.0,
         )
         r.raise_for_status()
         arr = r.json() or []
@@ -454,7 +471,7 @@ async def fetch_route_info(orig: str, dest: str) -> str:
         r = await client.get(
             f"https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}",
             params={"overview": "false"},
-            timeout=4.5,
+            timeout=5.0,
         )
         r.raise_for_status()
         routes = r.json().get("routes") or []
@@ -530,7 +547,7 @@ async def fetch_ddg_search(query: str) -> str:
             "https://api.duckduckgo.com/",
             params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=3.0,
+            timeout=3.5,
         )
         r.raise_for_status()
         d = r.json()
@@ -550,28 +567,30 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
     now = time.monotonic()
     forced = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/")
     defaults = [
-        "gemini-2.0-flash-lite",
+        "gemini-2.5-flash",
         "gemini-flash-latest",
         "gemini-2.0-flash",
-        "gemini-2.5-flash",
+        "gemini-2.0-flash-lite",
     ]
     if force_refresh or not CACHED_GEMINI_MODELS or (now - CACHED_GEMINI_TS) > 1800:
         client = get_http()
         discovered: list[str] = []
         try:
-            r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}", timeout=4.0)
+            r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}", timeout=4.5)
             r.raise_for_status()
             models = r.json().get("models", [])
             discovered = [
                 m.get("name", "").removeprefix("models/")
                 for m in models
-                if m.get("name") and "generateContent" in m.get("supportedGenerationMethods", [])
+                if m.get("name")
+                and _is_chat_gemini_model(m.get("name", ""))
+                and "generateContent" in m.get("supportedGenerationMethods", [])
             ]
         except Exception:
             discovered = []
 
         ordered: list[str] = []
-        if forced:
+        if forced and _is_chat_gemini_model(forced):
             ordered.append(forced)
         for p in defaults:
             if (not discovered or p in discovered) and p not in ordered:
@@ -586,28 +605,18 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
     return CACHED_GEMINI_MODELS
 
 
-async def pick_groq_model(key: str) -> str:
+async def pick_groq_models(key: str) -> list[str]:
     global CACHED_GROQ_MODEL
     forced = os.getenv("GROQ_MODEL", "").strip()
+    models: list[str] = []
     if forced:
-        CACHED_GROQ_MODEL = forced
-        return forced
-    if CACHED_GROQ_MODEL:
-        return CACHED_GROQ_MODEL
-    client = get_http()
-    r = await client.get(
-        "https://api.groq.com/openai/v1/models",
-        headers={"Authorization": f"Bearer {key}"},
-        timeout=4.0,
-    )
-    r.raise_for_status()
-    ids = [m.get("id", "") for m in r.json().get("data", []) if m.get("id")]
-    for pref in ("llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it"):
-        if pref in ids:
-            CACHED_GROQ_MODEL = pref
-            return pref
-    CACHED_GROQ_MODEL = ids[0] if ids else "llama-3.1-8b-instant"
-    return CACHED_GROQ_MODEL
+        models.append(forced)
+    if CACHED_GROQ_MODEL and CACHED_GROQ_MODEL not in models:
+        models.append(CACHED_GROQ_MODEL)
+    for m in GROQ_SAFE_MODELS:
+        if m not in models:
+            models.append(m)
+    return models[:3]
 
 
 async def ask_gemini(prompt: str, system: str, image_data: str | None = None) -> tuple[str, str]:
@@ -622,23 +631,27 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     payload = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 900},
+        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 1200},
     }
     client = get_http()
     last_err = ""
     for idx, model in enumerate(candidates):
+        if not _is_chat_gemini_model(model):
+            continue
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
         try:
-            r = await client.post(url, json=payload, timeout=7.5)
+            r = await client.post(url, json=payload, timeout=9.5)
             if r.status_code in (400, 404, 429, 503):
                 last_err = f"{model}: HTTP {r.status_code}"
                 if r.status_code == 404 and idx == 0:
                     candidates = await get_gemini_candidates(key, force_refresh=True)
                 continue
             r.raise_for_status()
-            reply = clean_ai_reply(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-            if has_repetition_loop(reply):
-                last_err = f"{model}: repetition loop"
+            data = r.json()
+            c_parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
+            reply = clean_ai_reply("".join(p.get("text", "") for p in c_parts if isinstance(p, dict)))
+            if not reply or has_repetition_loop(reply):
+                last_err = f"{model}: empty/repetition"
                 continue
             if model in CACHED_GEMINI_MODELS:
                 CACHED_GEMINI_MODELS.remove(model)
@@ -657,26 +670,39 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[s
     key = os.getenv("GROQ_API_KEY", "").strip()
     if not key:
         raise RuntimeError("Missing GROQ_API_KEY")
-    model = await pick_groq_model(key)
+    models = await pick_groq_models(key)
     client = get_http()
-    r = await client.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {key}"},
-        json={
-            "model": model,
-            "temperature": 0.2,
-            "frequency_penalty": 0.5,
-            "max_tokens": 900,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-        },
-        timeout=6.5,
-    )
-    r.raise_for_status()
-    reply = clean_ai_reply(r.json()["choices"][0]["message"]["content"])
-    if looks_arabic_heavy(reply) or has_repetition_loop(reply):
-        CACHED_GROQ_MODEL = None
-        raise RuntimeError("Groq output failed quality check")
-    return reply, f"groq:{model}"
+    last_err = ""
+    for model in models:
+        try:
+            r = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": model,
+                    "temperature": 0.25,
+                    "frequency_penalty": 0.5,
+                    "max_tokens": 1100,
+                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                },
+                timeout=8.0,
+            )
+            if r.status_code in (400, 404, 429, 503):
+                last_err = f"{model}: HTTP {r.status_code}"
+                if CACHED_GROQ_MODEL == model:
+                    CACHED_GROQ_MODEL = None
+                continue
+            r.raise_for_status()
+            reply = clean_ai_reply(r.json()["choices"][0]["message"]["content"])
+            if not reply or looks_arabic_heavy(reply) or has_repetition_loop(reply):
+                last_err = f"{model}: quality check failed"
+                continue
+            CACHED_GROQ_MODEL = model
+            return reply, f"groq:{model}"
+        except Exception as e:
+            last_err = f"{model}: {type(e).__name__}"
+            continue
+    raise RuntimeError(last_err or "All Groq models failed")
 
 
 async def generate(prompt: str, system: str, image_data: str | None = None):
@@ -772,11 +798,12 @@ def get_memories() -> str:
 def build_system_prompt() -> str:
     ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
     return (
-        f"You are {APP_NAME}, a fast, candid bridge-AI collaborator for Uthaman. "
+        f"You are {APP_NAME}, a fast, accurate exam-prep and bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
         "Rules: 1) Never fabricate PIN codes, routes, prices, or live facts. "
         "2) Use Verified TVM Weather, Verified India Post, or Verified Route directly when provided. "
-        "3) Reply concisely in natural Malayalam, Manglish, or English with zero filler."
+        "3) For exam questions, give clear structured points + concise explanation. "
+        "4) Reply in natural Malayalam, Manglish, or English with zero filler."
     )
 
 
@@ -851,6 +878,16 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "app": APP_NAME, "db": "pg" if USE_PG else "sqlite"}
+
+
+@app.post("/api/models/reset")
+def reset_models():
+    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS, CACHED_GROQ_MODEL, WEATHER_CACHE
+    CACHED_GEMINI_MODELS = []
+    CACHED_GEMINI_TS = 0.0
+    CACHED_GROQ_MODEL = None
+    WEATHER_CACHE = None
+    return {"ok": True}
 
 
 @app.get("/manifest.json")
@@ -1075,16 +1112,18 @@ async def edit_msg(conv_id: str, msg_id: str, body: EditMsgIn):
 async def retry_msg(conv_id: str, msg_id: str):
     conn = db()
     last_user = "Continue"
+    last_img = None
     try:
         row = conn.execute(
-            "SELECT content FROM msgs WHERE conv_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1",
+            "SELECT content, image_data FROM msgs WHERE conv_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1",
             (conv_id,),
         ).fetchone()
         last_user = _row_val(row, "content", "Continue") or "Continue"
+        last_img = _row_val(row, "image_data", None) or None
     except Exception:
         pass
     try:
-        reply, prov = await run_chat_turn(conn, conv_id, last_user, None)
+        reply, prov = await run_chat_turn(conn, conv_id, last_user, last_img)
     except Exception as e:
         conn.close()
         return JSONResponse(status_code=502, content={"detail": f"LLM error: {e}"})
@@ -1112,7 +1151,7 @@ WEB_HTML = """<!doctype html>
     :root{
       --bg:#070b14;--panel:rgba(16,24,40,.92);--card:rgba(21,31,52,.94);
       --line:rgba(255,255,255,.11);--text:#f1f5f9;--muted:#94a3b8;
-      --accent:#10b981;--amber:#f59e0b;--user:#2563eb;
+      --accent:#10b981;--amber:#f59e0b;--danger:#ef4444;
     }
     *{box-sizing:border-box}
     body{
@@ -1133,7 +1172,6 @@ WEB_HTML = """<!doctype html>
     .bot-svg{width:42px;height:42px;filter:drop-shadow(0 0 10px rgba(16,185,129,.35))}
     .bot-ant{transform-origin:32px 14px;animation:ant 2.6s ease-in-out infinite}
     .bot-eye{transform-origin:center;animation:blink 4.2s infinite}
-    .bot-mouth{transition:all .2s}
     body.busy .bot-svg{animation:bob .65s ease-in-out infinite alternate}
     body.busy .bot-mouth{stroke:var(--amber)}
     @keyframes ant{0%,100%{transform:rotate(-8deg)}50%{transform:rotate(8deg)}}
@@ -1145,6 +1183,7 @@ WEB_HTML = """<!doctype html>
     .msg{max-width:84%;padding:12px 15px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.58}
     .user{align-self:flex-end;background:linear-gradient(135deg,#2563eb,#1d4ed8);box-shadow:0 8px 20px rgba(37,99,235,.22)}
     .assistant{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--accent)}
+    .assistant.error{border-left-color:var(--danger);background:rgba(127,29,29,.22)}
     .msg img{max-width:100%;border-radius:12px;margin-top:8px;display:block}
     .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
     .btn{background:rgba(255,255,255,.05);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:7px 10px;font-size:12px;cursor:pointer;text-decoration:none}
@@ -1224,7 +1263,7 @@ WEB_HTML = """<!doctype html>
   </div>
 
   <script>
-    let convId=null, rec=null, listening=false, pendingImg=null;
+    let convId=null, rec=null, listening=false, pendingImg=null, lastUserText='', lastUserImg=null;
     if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
     function setBusy(on){document.body.classList.toggle('busy',on);document.getElementById('statusPill').textContent=on?'THINKING':'LIVE';}
     function copyLink(){navigator.clipboard?.writeText(location.href);}
@@ -1234,19 +1273,92 @@ WEB_HTML = """<!doctype html>
     function clearPendingImg(){pendingImg=null;document.getElementById('imgFile').value='';document.getElementById('camFile').value='';document.getElementById('previewBar').style.display='none';}
     function openStudio(){document.getElementById('studioModal').classList.add('open');}
     function closeStudio(){document.getElementById('studioModal').classList.remove('open');}
-    async function runStudio(){const p=document.getElementById('studioPrompt').value.trim();if(!p)return;closeStudio();setBusy(true);const w=renderMsg({role:'assistant',content:'Generating image...'});try{const r=await fetch('/api/generate-image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});const d=await safeJson(r);if(!r.ok)throw new Error(d.detail||'Failed');w.remove();renderMsg({role:'assistant',content:'Generated: '+p,image_data:d.image_data});}catch(err){w.textContent='Error: '+err.message;}finally{setBusy(false);}}
+    async function runStudio(){const p=document.getElementById('studioPrompt').value.trim();if(!p)return;closeStudio();setBusy(true);const w=renderMsg({role:'assistant',content:'Generating image...'});try{const r=await fetch('/api/generate-image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});const d=await safeJson(r);if(!r.ok)throw new Error(d.detail||'Failed');w.remove();renderMsg({role:'assistant',content:'Generated: '+p,image_data:d.image_data});}catch(err){w.remove();renderMsg({role:'assistant',content:'Error: '+err.message,isError:true});}finally{setBusy(false);}}
     async function loadConvs(){try{const r=await fetch('/api/convs');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');const sp=document.createElement('span');sp.textContent=c.title||'Chat';sp.style.flex='1';sp.onclick=()=>openConv(c.id);const del=document.createElement('button');del.className='del';del.textContent='✕';del.onclick=async ev=>{ev.stopPropagation();await fetch('/api/convs/'+c.id,{method:'DELETE'});if(convId===c.id)newConv();loadConvs();};d.append(sp,del);el.appendChild(d);});}catch{}}
     async function loadTasks(){try{const r=await fetch('/api/tasks');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('taskList');el.innerHTML='';arr.forEach(t=>{const d=document.createElement('div');d.className='conv';d.textContent=(t.due_at?new Date(t.due_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' ':'')+t.title;d.onclick=async()=>{await fetch('/api/tasks/'+t.id,{method:'DELETE'});loadTasks();};el.appendChild(d);});}catch{}}
-    function renderMsg(m){const d=document.createElement('div');d.className='msg '+m.role;d.textContent=m.content||'';if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}if(m.role==='user'&&m.id){const a=document.createElement('div');a.className='acts';const e=document.createElement('button');e.className='btn';e.textContent='Edit';e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;setBusy(true);try{const r=await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});const dta=await safeJson(r);if(!r.ok)throw new Error(dta.detail||'Edit failed');openConv(convId);}catch(err){alert(err.message);}finally{setBusy(false);}};a.appendChild(e);d.appendChild(a);}if(m.role==='assistant'&&m.content){const a=document.createElement('div');a.className='acts';const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);const cp=document.createElement('button');cp.className='btn';cp.textContent='Copy';cp.onclick=()=>navigator.clipboard?.writeText(m.content);const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=async()=>{if(!convId||!m.id)return;setBusy(true);try{const r=await fetch(`/api/convs/${convId}/msgs/${m.id}/retry`,{method:'POST'});const dta=await safeJson(r);if(!r.ok)throw new Error(dta.detail||'Retry failed');openConv(convId);}catch(err){alert(err.message);}finally{setBusy(false);}};a.append(s,cp,rt);if(m.image_data){const dl=document.createElement('a');dl.className='btn';dl.href=m.image_data;dl.download='amban.png';dl.textContent='⬇ Download';a.appendChild(dl);}d.appendChild(a);}const box=document.getElementById('msgs');box.appendChild(d);box.scrollTop=box.scrollHeight;return d;}
+    async function retryLast(targetCard){
+      if(!lastUserText && !lastUserImg)return;
+      setBusy(true);
+      const w=renderMsg({role:'assistant',content:'Retrying...'});
+      try{
+        let r;
+        if(convId && targetCard?.dataset?.msgId){
+          r=await fetch(`/api/convs/${convId}/msgs/${targetCard.dataset.msgId}/retry`,{method:'POST'});
+        }else{
+          r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:lastUserText,image_data:lastUserImg})});
+        }
+        const data=await safeJson(r);
+        if(!r.ok)throw new Error(data.detail||'Retry failed');
+        convId=data.conv_id||convId;
+        w.remove();
+        renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});
+        loadConvs();loadTasks();
+      }catch(err){
+        w.remove();
+        renderMsg({role:'assistant',content:'Error: '+err.message,isError:true});
+      }finally{setBusy(false);}
+    }
+    function renderMsg(m){
+      const isErr=!!m.isError||(m.role==='assistant'&&String(m.content||'').startsWith('Error:'));
+      const d=document.createElement('div');
+      d.className='msg '+m.role+(isErr?' error':'');
+      if(m.id)d.dataset.msgId=m.id;
+      d.textContent=m.content||'';
+      if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}
+      if(m.role==='user'&&m.id){
+        const a=document.createElement('div');a.className='acts';
+        const e=document.createElement('button');e.className='btn';e.textContent='Edit';
+        e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;setBusy(true);try{const r=await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});const dta=await safeJson(r);if(!r.ok)throw new Error(dta.detail||'Edit failed');openConv(convId);}catch(err){alert(err.message);}finally{setBusy(false);}};
+        a.appendChild(e);d.appendChild(a);
+      }
+      if(m.role==='assistant'&&m.content){
+        const a=document.createElement('div');a.className='acts';
+        if(!isErr){
+          const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);
+          const cp=document.createElement('button');cp.className='btn';cp.textContent='Copy';cp.onclick=()=>navigator.clipboard?.writeText(m.content);
+          a.append(s,cp);
+        }
+        const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=()=>retryLast(d);
+        a.appendChild(rt);
+        if(m.image_data){const dl=document.createElement('a');dl.className='btn';dl.href=m.image_data;dl.download='amban.png';dl.textContent='⬇ Download';a.appendChild(dl);}
+        d.appendChild(a);
+      }
+      const box=document.getElementById('msgs');box.appendChild(d);box.scrollTop=box.scrollHeight;return d;
+    }
     async function openConv(id){convId=id;const r=await fetch(`/api/convs/${id}/msgs`);const arr=await safeJson(r);document.getElementById('msgs').innerHTML='';if(Array.isArray(arr))arr.forEach(renderMsg);loadConvs();}
-    function newConv(){convId=null;clearPendingImg();document.getElementById('msgs').innerHTML='';loadConvs();}
-    async function sendMsg(e){e.preventDefault();const inp=document.getElementById('inp');const msg=inp.value.trim();if(!msg&&!pendingImg)return;const img=pendingImg;inp.value='';clearPendingImg();renderMsg({role:'user',content:msg,image_data:img});const w=renderMsg({role:'assistant',content:'Thinking...'});setBusy(true);try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg,image_data:img})});const data=await safeJson(r);if(!r.ok)throw new Error(data.detail||'Request failed');convId=data.conv_id||convId;w.remove();renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});loadConvs();loadTasks();}catch(err){w.textContent='Error: '+err.message;}finally{setBusy(false);}}
+    function newConv(){convId=null;lastUserText='';lastUserImg=null;clearPendingImg();document.getElementById('msgs').innerHTML='';loadConvs();}
+    async function sendMsg(e){
+      e.preventDefault();
+      const inp=document.getElementById('inp');
+      const msg=inp.value.trim();
+      if(!msg&&!pendingImg)return;
+      const img=pendingImg;
+      lastUserText=msg;lastUserImg=img;
+      inp.value='';clearPendingImg();
+      renderMsg({role:'user',content:msg,image_data:img});
+      const w=renderMsg({role:'assistant',content:'Thinking...'});
+      setBusy(true);
+      try{
+        const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg,image_data:img})});
+        const data=await safeJson(r);
+        if(!r.ok)throw new Error(data.detail||'Request failed');
+        convId=data.conv_id||convId;
+        w.remove();
+        renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});
+        loadConvs();loadTasks();
+      }catch(err){
+        w.remove();
+        renderMsg({role:'assistant',content:'Error: '+err.message,isError:true});
+      }finally{setBusy(false);}
+    }
     function toggleMic(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR)return alert('Mic not supported');if(listening&&rec){rec.stop();return;}rec=new SR();rec.lang='ml-IN';rec.onstart=()=>{listening=true;document.getElementById('micBtn').textContent='⏹️';};rec.onresult=ev=>{document.getElementById('inp').value=ev.results[0][0].transcript;};rec.onend=()=>{listening=false;document.getElementById('micBtn').textContent='🎤';};rec.start();}
     loadConvs();loadTasks();
   </script>
 </body>
 </html>
 """
+
+
 @app.get("/", response_class=HTMLResponse)
 def web_home():
     return WEB_HTML
