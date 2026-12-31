@@ -46,6 +46,17 @@ APP_NAME = "AMBAN.AI"
 
 BLOCKED_GEMINI = ("tts", "audio", "imagen", "veo", "embedding", "live", "native-audio")
 GROQ_SAFE_MODELS = ("llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it")
+WEATHER_WORDS = (
+    "weather",
+    "whether",
+    "mazha",
+    "rain",
+    "temp",
+    "temperature",
+    "choodu",
+    "humidity",
+    "forecast",
+)
 
 CACHED_GEMINI_MODELS: list[str] = []
 CACHED_GEMINI_TS = 0.0
@@ -53,8 +64,8 @@ CACHED_GROQ_MODEL: str | None = None
 LAST_CLEANUP_TS = 0.0
 CLEANUP_INTERVAL_SEC = 6 * 3600
 
-WEATHER_CACHE: tuple[float, str] | None = None
-WEATHER_CACHE_TTL_SEC = 600
+WEATHER_CACHE: dict[str, tuple[float, str]] = {}
+WEATHER_CACHE_TTL_SEC = 300
 
 IMAGE_CACHE: dict[str, tuple[float, str, str]] = {}
 IMAGE_CACHE_TTL_SEC = 1800
@@ -350,35 +361,114 @@ def weather_desc(code) -> str:
         return "Unknown"
 
 
-async def fetch_weather_tvm() -> str:
-    global WEATHER_CACHE
-    now = time.monotonic()
-    if WEATHER_CACHE and (now - WEATHER_CACHE[0]) < WEATHER_CACHE_TTL_SEC:
-        return WEATHER_CACHE[1]
+def is_weather_query(text: str) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in WEATHER_WORDS)
+
+
+def extract_weather_place(text: str) -> str:
+    low = (text or "").lower()
+    if "tvm" in low or "trivandrum" in low or "thiruvananthapuram" in low:
+        return "Thiruvananthapuram"
+    m = re.search(r"\b(?:in|at|of|for)\s+([a-zA-Z]{3,30})\b", text or "", re.IGNORECASE)
+    if m:
+        cand = m.group(1).strip()
+        if cand.lower() not in ("tvm", "kerala", "india", "now", "today", "ippo"):
+            return cand
+    for city in ("nedumangad", "kochi", "ernakulam", "kozhikode", "thrissur", "kollam", "alappuzha", "kannur", "palakkad", "kottayam"):
+        if city in low:
+            return city.title()
+    return "Thiruvananthapuram"
+
+
+async def geocode_weather_place(place: str) -> tuple[float, float, str] | None:
+    if place.lower() == "thiruvananthapuram":
+        return (8.5241, 76.9366, "Thiruvananthapuram, Kerala")
     client = get_http()
     try:
         r = await client.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": 8.5241,
-                "longitude": 76.9366,
-                "current": "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m",
-                "timezone": "Asia/Kolkata",
-            },
-            timeout=6.0,
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": place, "count": 1, "language": "en", "format": "json"},
+            timeout=5.0,
         )
         r.raise_for_status()
-        cur = r.json().get("current") or {}
-        desc = weather_desc(cur.get("weather_code"))
-        info = (
-            f"Verified TVM Weather: {desc}, temp={cur.get('temperature_2m')}C, "
-            f"humidity={cur.get('relative_humidity_2m')}%, rain={cur.get('precipitation')}mm, "
-            f"wind={cur.get('wind_speed_10m')} km/h"
-        )
-        WEATHER_CACHE = (now, info)
-        return info
+        res = r.json().get("results") or []
+        if not res:
+            return None
+        top = res[0]
+        label = ", ".join(x for x in (top.get("name"), top.get("admin1")) if x)
+        return float(top["latitude"]), float(top["longitude"]), label or place
     except Exception:
-        return WEATHER_CACHE[1] if WEATHER_CACHE else ""
+        return None
+
+
+async def fetch_wttr_backup(place: str) -> str | None:
+    client = get_http()
+    try:
+        r = await client.get(f"https://wttr.in/{quote(place)}?format=j1", timeout=6.0)
+        r.raise_for_status()
+        cur = ((r.json().get("current_condition") or [{}])[0])
+        if "temp_C" not in cur:
+            return None
+        desc = (((cur.get("weatherDesc") or [{}])[0]).get("value")) or "Live"
+        return (
+            f"📍 {place} (wttr.in)\n"
+            f"• Condition: {desc}\n"
+            f"• Temp: {cur.get('temp_C')}°C (Feels {cur.get('FeelsLikeC')}°C)\n"
+            f"• Humidity: {cur.get('humidity')}%\n"
+            f"• Rain: {cur.get('precipMM')} mm\n"
+            f"• Wind: {cur.get('windspeedKmph')} km/h"
+        )
+    except Exception:
+        return None
+
+
+async def get_direct_weather_reply(user_message: str) -> str:
+    place = extract_weather_place(user_message)
+    key = place.lower()
+    now = time.monotonic()
+    cached = WEATHER_CACHE.get(key)
+    if cached and (now - cached[0]) < WEATHER_CACHE_TTL_SEC:
+        return cached[1]
+
+    coords = await geocode_weather_place(place)
+    if coords:
+        lat, lon, label = coords
+        client = get_http()
+        try:
+            r = await client.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lon,
+                    "current": "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m",
+                    "timezone": "Asia/Kolkata",
+                },
+                timeout=6.5,
+            )
+            r.raise_for_status()
+            cur = r.json().get("current") or {}
+            if "temperature_2m" in cur:
+                desc = weather_desc(cur.get("weather_code"))
+                out = (
+                    f"📍 {label}\n"
+                    f"• Condition: {desc}\n"
+                    f"• Temp: {cur.get('temperature_2m')}°C (Feels {cur.get('apparent_temperature')}°C)\n"
+                    f"• Humidity: {cur.get('relative_humidity_2m')}%\n"
+                    f"• Rain: {cur.get('precipitation')} mm\n"
+                    f"• Wind: {cur.get('wind_speed_10m')} km/h"
+                )
+                WEATHER_CACHE[key] = (now, out)
+                return out
+        except Exception:
+            pass
+
+    backup = await fetch_wttr_backup(place)
+    if backup:
+        WEATHER_CACHE[key] = (now, backup)
+        return backup
+
+    return f"Live weather feed for {place} is temporarily unreachable right now; please retry."
 
 
 async def fetch_pincode_info(pin: str) -> str:
@@ -513,11 +603,6 @@ def parse_reminder_from_text(text: str) -> tuple[str, str] | None:
     return title[:160], due_iso
 
 
-def wants_weather(text: str) -> bool:
-    low = (text or "").lower()
-    return any(k in low for k in ("weather", "whether", "mazha", "rain", "temp", "temperature", "choodu", "humidity"))
-
-
 def wants_web_search(text: str) -> bool:
     low = (text or "").lower()
     keys = (
@@ -631,7 +716,7 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     payload = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 1200},
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 1200},
     }
     client = get_http()
     last_err = ""
@@ -798,10 +883,10 @@ def get_memories() -> str:
 def build_system_prompt() -> str:
     ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
     return (
-        f"You are {APP_NAME}, a fast, accurate exam-prep and bridge-AI collaborator for Uthaman. "
+        f"You are {APP_NAME}, an accurate exam-prep and bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
-        "Rules: 1) Never fabricate PIN codes, routes, prices, or live facts. "
-        "2) Use Verified TVM Weather, Verified India Post, or Verified Route directly when provided. "
+        "Rules: 1) Never fabricate PIN codes, routes, prices, weather, or live facts. "
+        "2) Use Verified India Post or Verified Route directly when provided. "
         "3) For exam questions, give clear structured points + concise explanation. "
         "4) Reply in natural Malayalam, Manglish, or English with zero filler."
     )
@@ -822,11 +907,6 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
         recent = []
 
     live_ctx = []
-    if wants_weather(user_message or ""):
-        w_info = await fetch_weather_tvm()
-        if w_info:
-            live_ctx.append(w_info)
-
     pins = PIN_RE.findall(user_message or "")
     if pins:
         live_ctx.append(await fetch_pincode_info(pins[0]))
@@ -882,11 +962,11 @@ def healthz():
 
 @app.post("/api/models/reset")
 def reset_models():
-    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS, CACHED_GROQ_MODEL, WEATHER_CACHE
+    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS, CACHED_GROQ_MODEL
     CACHED_GEMINI_MODELS = []
     CACHED_GEMINI_TS = 0.0
     CACHED_GROQ_MODEL = None
-    WEATHER_CACHE = None
+    WEATHER_CACHE.clear()
     return {"ok": True}
 
 
@@ -1045,15 +1125,19 @@ async def api_chat(body: ChatIn):
 
     generated_img = None
     try:
-        img_prompt = wants_image_gen(msg)
-        if img_prompt and not body.image_data:
-            try:
-                generated_img, prov = await generate_free_image(img_prompt)
-                reply = f"Generated image for: {img_prompt}"
-            except Exception as e:
-                reply, prov = await run_chat_turn(conn, conv_id, f"{msg} (image gen note: {e})", None)
+        if msg and not body.image_data and is_weather_query(msg):
+            reply = await get_direct_weather_reply(msg)
+            prov = "weather-live"
         else:
-            reply, prov = await run_chat_turn(conn, conv_id, msg, body.image_data)
+            img_prompt = wants_image_gen(msg)
+            if img_prompt and not body.image_data:
+                try:
+                    generated_img, prov = await generate_free_image(img_prompt)
+                    reply = f"Generated image for: {img_prompt}"
+                except Exception as e:
+                    reply, prov = await run_chat_turn(conn, conv_id, f"{msg} (image gen note: {e})", None)
+            else:
+                reply, prov = await run_chat_turn(conn, conv_id, msg, body.image_data)
     except Exception as e:
         conn.close()
         return JSONResponse(status_code=502, content={"detail": f"LLM error: {e}", "conv_id": conv_id})
@@ -1091,7 +1175,10 @@ async def edit_msg(conv_id: str, msg_id: str, body: EditMsgIn):
     except Exception:
         pass
     try:
-        reply, prov = await run_chat_turn(conn, conv_id, new_text, None)
+        if is_weather_query(new_text):
+            reply, prov = await get_direct_weather_reply(new_text), "weather-live"
+        else:
+            reply, prov = await run_chat_turn(conn, conv_id, new_text, None)
     except Exception as e:
         conn.close()
         return JSONResponse(status_code=502, content={"detail": f"LLM error: {e}"})
@@ -1123,7 +1210,10 @@ async def retry_msg(conv_id: str, msg_id: str):
     except Exception:
         pass
     try:
-        reply, prov = await run_chat_turn(conn, conv_id, last_user, last_img)
+        if last_user and not last_img and is_weather_query(last_user):
+            reply, prov = await get_direct_weather_reply(last_user), "weather-live"
+        else:
+            reply, prov = await run_chat_turn(conn, conv_id, last_user, last_img)
     except Exception as e:
         conn.close()
         return JSONResponse(status_code=502, content={"detail": f"LLM error: {e}"})
