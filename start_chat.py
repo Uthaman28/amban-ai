@@ -120,18 +120,14 @@ class DBConn:
         self.conn.commit()
 
     def close(self):
-        if self.is_pg:
-            try:
-                self.conn.close()
-            except Exception:
-                pass
+        try:
+            self.conn.close()
+        except Exception:
+            pass
 
 
-def db() -> DBConn:
+def _sqlite_conn() -> DBConn:
     global _SQLITE_CONN
-    if USE_PG:
-        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=4)
-        return DBConn(conn, True)
     with _SQLITE_LOCK:
         if _SQLITE_CONN is None:
             conn = sqlite3.connect(DB_PATH, timeout=6, check_same_thread=False)
@@ -140,6 +136,16 @@ def db() -> DBConn:
             conn.execute("PRAGMA synchronous=NORMAL")
             _SQLITE_CONN = conn
         return DBConn(_SQLITE_CONN, False)
+
+
+def db() -> DBConn:
+    if USE_PG:
+        try:
+            conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=4)
+            return DBConn(conn, True)
+        except Exception:
+            return _sqlite_conn()
+    return _sqlite_conn()
 
 
 def _row_val(row, key: str, default=""):
@@ -154,13 +160,16 @@ def _row_val(row, key: str, default=""):
 
 
 def init_db():
-    conn = db()
-    conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
-    conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
-    conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
-    conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT, due_at TEXT, done INTEGER DEFAULT 0, created_at TEXT)")
-    conn.commit()
-    conn.close()
+    try:
+        conn = db()
+        conn.execute("CREATE TABLE IF NOT EXISTS convs (id TEXT PRIMARY KEY, title TEXT, summary TEXT, created_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS msgs (id TEXT PRIMARY KEY, conv_id TEXT, role TEXT, content TEXT, provider TEXT, image_data TEXT, created_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, fact TEXT, updated_at TEXT)")
+        conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT, due_at TEXT, done INTEGER DEFAULT 0, created_at TEXT)")
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
 
 
 def cleanup_old_chats(force: bool = False):
@@ -170,11 +179,14 @@ def cleanup_old_chats(force: bool = False):
         return
     LAST_CLEANUP_TS = now_ts
     cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).isoformat()
-    conn = db()
-    conn.execute("DELETE FROM msgs WHERE conv_id IN (SELECT id FROM convs WHERE created_at < ?)", (cutoff_iso,))
-    conn.execute("DELETE FROM convs WHERE created_at < ?", (cutoff_iso,))
-    conn.commit()
-    conn.close()
+    try:
+        conn = db()
+        conn.execute("DELETE FROM msgs WHERE conv_id IN (SELECT id FROM convs WHERE created_at < ?)", (cutoff_iso,))
+        conn.execute("DELETE FROM convs WHERE created_at < ?", (cutoff_iso,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
 
 
 init_db()
@@ -735,20 +747,26 @@ def save_memory_if_explicit(message: str):
     m = (message or "").strip()
     low = m.lower()
     if any(k in low for k in ("remember ", "ormikkuka ", "ente exam ", "my exam ", "i am preparing ")):
-        conn = db()
-        conn.execute(
-            "INSERT INTO memories (id, fact, updated_at) VALUES (?, ?, ?)",
-            (str(uuid.uuid4()), m[:240], datetime.now(timezone.utc).isoformat()),
-        )
-        conn.commit()
-        conn.close()
+        try:
+            conn = db()
+            conn.execute(
+                "INSERT INTO memories (id, fact, updated_at) VALUES (?, ?, ?)",
+                (str(uuid.uuid4()), m[:240], datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
 
 
 def get_memories() -> str:
-    conn = db()
-    rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 6").fetchall()
-    conn.close()
-    return "\n".join(f"- {_row_val(r, 'fact')}" for r in rows)
+    try:
+        conn = db()
+        rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 6").fetchall()
+        conn.close()
+        return "\n".join(f"- {_row_val(r, 'fact')}" for r in rows)
+    except Exception:
+        return ""
 
 
 def build_system_prompt() -> str:
@@ -763,12 +781,18 @@ def build_system_prompt() -> str:
 
 
 async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_data: str | None) -> tuple[str, str]:
-    row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
-    recent = conn.execute(
-        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 8",
-        (conv_id,),
-    ).fetchall()
-    recent = list(reversed(recent))
+    summary = ""
+    recent = []
+    try:
+        row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
+        summary = sanitize_summary(_row_val(row, "summary"))
+        recent = conn.execute(
+            "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 8",
+            (conv_id,),
+        ).fetchall()
+        recent = list(reversed(recent))
+    except Exception:
+        recent = []
 
     live_ctx = []
     if wants_weather(user_message or ""):
@@ -793,11 +817,14 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
     rem = parse_reminder_from_text(user_message or "")
     if rem:
         title, due_iso = rem
-        conn.execute(
-            "INSERT INTO tasks (id, title, due_at, done, created_at) VALUES (?, ?, ?, 0, ?)",
-            (str(uuid.uuid4()), title, due_iso, datetime.now(timezone.utc).isoformat()),
-        )
-        conn.commit()
+        try:
+            conn.execute(
+                "INSERT INTO tasks (id, title, due_at, done, created_at) VALUES (?, ?, ?, 0, ?)",
+                (str(uuid.uuid4()), title, due_iso, datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        except Exception:
+            pass
         live_ctx.append(f"Saved alarm/task: {title}" + (f" at {due_iso}" if due_iso else ""))
 
     if wants_web_search(user_message or "") and not live_ctx:
@@ -806,7 +833,6 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
             live_ctx.append(f"Web snippet: {ddg}")
 
     memories = get_memories()
-    summary = sanitize_summary(_row_val(row, "summary"))
     hist_txt = "\n".join(f"{_row_val(m, 'role')}: {_row_val(m, 'content')[:320]}" for m in recent)
     prompt_parts = []
     if memories:
@@ -835,7 +861,7 @@ def manifest():
             "short_name": APP_NAME,
             "start_url": "/",
             "display": "standalone",
-            "background_color": "#0b0f17",
+            "background_color": "#070b14",
             "theme_color": "#10b981",
             "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
         }
@@ -852,7 +878,7 @@ def service_worker():
 def icon_svg():
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
-        '<rect width="128" height="128" rx="28" fill="#0b1220"/>'
+        '<rect width="128" height="128" rx="28" fill="#070b14"/>'
         '<circle cx="64" cy="64" r="36" fill="#10b981"/>'
         '<text x="64" y="74" text-anchor="middle" font-size="34" font-family="sans-serif" font-weight="800" fill="#03130e">AI</text>'
         "</svg>"
@@ -863,66 +889,81 @@ def icon_svg():
 @app.get("/api/convs")
 def list_convs():
     cleanup_old_chats()
-    conn = db()
-    rows = conn.execute("SELECT id, title, created_at FROM convs ORDER BY created_at DESC LIMIT 50").fetchall()
-    conn.close()
-    return [{"id": _row_val(r, "id"), "title": _row_val(r, "title"), "created_at": _row_val(r, "created_at")} for r in rows]
+    try:
+        conn = db()
+        rows = conn.execute("SELECT id, title, created_at FROM convs ORDER BY created_at DESC LIMIT 50").fetchall()
+        conn.close()
+        return [{"id": _row_val(r, "id"), "title": _row_val(r, "title"), "created_at": _row_val(r, "created_at")} for r in rows]
+    except Exception:
+        return []
 
 
 @app.get("/api/convs/{conv_id}/msgs")
 def list_msgs(conv_id: str):
-    conn = db()
-    rows = conn.execute(
-        "SELECT id, role, content, provider, image_data, created_at FROM msgs WHERE conv_id = ? ORDER BY created_at ASC LIMIT 120",
-        (conv_id,),
-    ).fetchall()
-    conn.close()
-    return [
-        {
-            "id": _row_val(r, "id"),
-            "role": _row_val(r, "role"),
-            "content": _row_val(r, "content"),
-            "provider": _row_val(r, "provider"),
-            "image_data": _row_val(r, "image_data"),
-            "created_at": _row_val(r, "created_at"),
-        }
-        for r in rows
-    ]
+    try:
+        conn = db()
+        rows = conn.execute(
+            "SELECT id, role, content, provider, image_data, created_at FROM msgs WHERE conv_id = ? ORDER BY created_at ASC LIMIT 120",
+            (conv_id,),
+        ).fetchall()
+        conn.close()
+        return [
+            {
+                "id": _row_val(r, "id"),
+                "role": _row_val(r, "role"),
+                "content": _row_val(r, "content"),
+                "provider": _row_val(r, "provider"),
+                "image_data": _row_val(r, "image_data"),
+                "created_at": _row_val(r, "created_at"),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
 
 
 @app.delete("/api/convs/{conv_id}")
 def delete_conv(conv_id: str):
-    conn = db()
-    conn.execute("DELETE FROM msgs WHERE conv_id = ?", (conv_id,))
-    conn.execute("DELETE FROM convs WHERE id = ?", (conv_id,))
-    conn.commit()
-    conn.close()
+    try:
+        conn = db()
+        conn.execute("DELETE FROM msgs WHERE conv_id = ?", (conv_id,))
+        conn.execute("DELETE FROM convs WHERE id = ?", (conv_id,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
     return {"ok": True}
 
 
 @app.get("/api/tasks")
 def list_tasks():
-    conn = db()
-    rows = conn.execute("SELECT id, title, due_at, done, created_at FROM tasks ORDER BY created_at DESC LIMIT 50").fetchall()
-    conn.close()
-    return [
-        {
-            "id": _row_val(r, "id"),
-            "title": _row_val(r, "title"),
-            "due_at": _row_val(r, "due_at"),
-            "done": _row_val(r, "done", 0),
-            "created_at": _row_val(r, "created_at"),
-        }
-        for r in rows
-    ]
+    try:
+        conn = db()
+        rows = conn.execute("SELECT id, title, due_at, done, created_at FROM tasks ORDER BY created_at DESC LIMIT 50").fetchall()
+        conn.close()
+        return [
+            {
+                "id": _row_val(r, "id"),
+                "title": _row_val(r, "title"),
+                "due_at": _row_val(r, "due_at"),
+                "done": _row_val(r, "done", 0),
+                "created_at": _row_val(r, "created_at"),
+            }
+            for r in rows
+        ]
+    except Exception:
+        return []
 
 
 @app.delete("/api/tasks/{task_id}")
 def delete_task(task_id: str):
-    conn = db()
-    conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-    conn.commit()
-    conn.close()
+    try:
+        conn = db()
+        conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
     return {"ok": True}
 
 
@@ -931,8 +972,11 @@ async def api_generate_image(body: ImgIn):
     prompt = (body.prompt or "").strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt required")
-    data_url, prov = await generate_free_image(prompt)
-    return {"image_data": data_url, "provider": prov}
+    try:
+        data_url, prov = await generate_free_image(prompt)
+        return {"image_data": data_url, "provider": prov}
+    except Exception as e:
+        return JSONResponse(status_code=502, content={"detail": f"Image gen failed: {e}"})
 
 
 @app.post("/api/chat")
@@ -944,38 +988,48 @@ async def api_chat(body: ChatIn):
     save_memory_if_explicit(msg)
     conn = db()
     conv_id = body.conv_id or str(uuid.uuid4())
-    exists = conn.execute("SELECT id FROM convs WHERE id = ?", (conv_id,)).fetchone()
-    if not exists:
-        title = (msg or "Image Chat")[:48]
-        conn.execute(
-            "INSERT INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?)",
-            (conv_id, title, datetime.now(timezone.utc).isoformat()),
-        )
-
-    user_msg_id = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'user', ?, '', ?, ?)",
-        (user_msg_id, conv_id, msg, body.image_data or "", now_iso),
-    )
+    user_msg_id = str(uuid.uuid4())
+    try:
+        exists = conn.execute("SELECT id FROM convs WHERE id = ?", (conv_id,)).fetchone()
+        if not exists:
+            title = (msg or "Image Chat")[:48]
+            conn.execute(
+                "INSERT INTO convs (id, title, summary, created_at) VALUES (?, ?, '', ?)",
+                (conv_id, title, now_iso),
+            )
+        conn.execute(
+            "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'user', ?, '', ?, ?)",
+            (user_msg_id, conv_id, msg, body.image_data or "", now_iso),
+        )
+        conn.commit()
+    except Exception:
+        pass
 
     generated_img = None
-    img_prompt = wants_image_gen(msg)
-    if img_prompt and not body.image_data:
-        try:
-            generated_img, prov = await generate_free_image(img_prompt)
-            reply = f"Generated image for: {img_prompt}"
-        except Exception as e:
-            reply, prov = await run_chat_turn(conn, conv_id, f"{msg} (image gen note: {e})", None)
-    else:
-        reply, prov = await run_chat_turn(conn, conv_id, msg, body.image_data)
+    try:
+        img_prompt = wants_image_gen(msg)
+        if img_prompt and not body.image_data:
+            try:
+                generated_img, prov = await generate_free_image(img_prompt)
+                reply = f"Generated image for: {img_prompt}"
+            except Exception as e:
+                reply, prov = await run_chat_turn(conn, conv_id, f"{msg} (image gen note: {e})", None)
+        else:
+            reply, prov = await run_chat_turn(conn, conv_id, msg, body.image_data)
+    except Exception as e:
+        conn.close()
+        return JSONResponse(status_code=502, content={"detail": f"LLM error: {e}", "conv_id": conv_id})
 
     bot_msg_id = str(uuid.uuid4())
-    conn.execute(
-        "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
-        (bot_msg_id, conv_id, reply, prov, generated_img or "", datetime.now(timezone.utc).isoformat()),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, ?, ?)",
+            (bot_msg_id, conv_id, reply, prov, generated_img or "", datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    except Exception:
+        pass
     conn.close()
 
     return {
@@ -994,14 +1048,25 @@ async def edit_msg(conv_id: str, msg_id: str, body: EditMsgIn):
     if not new_text:
         raise HTTPException(status_code=400, detail="Message required")
     conn = db()
-    conn.execute("UPDATE msgs SET content = ? WHERE id = ? AND conv_id = ?", (new_text, msg_id, conv_id))
-    reply, prov = await run_chat_turn(conn, conv_id, new_text, None)
+    try:
+        conn.execute("UPDATE msgs SET content = ? WHERE id = ? AND conv_id = ?", (new_text, msg_id, conv_id))
+        conn.commit()
+    except Exception:
+        pass
+    try:
+        reply, prov = await run_chat_turn(conn, conv_id, new_text, None)
+    except Exception as e:
+        conn.close()
+        return JSONResponse(status_code=502, content={"detail": f"LLM error: {e}"})
     bot_msg_id = str(uuid.uuid4())
-    conn.execute(
-        "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, '', ?)",
-        (bot_msg_id, conv_id, reply, prov, datetime.now(timezone.utc).isoformat()),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, '', ?)",
+            (bot_msg_id, conv_id, reply, prov, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    except Exception:
+        pass
     conn.close()
     return {"reply": reply, "provider": prov, "bot_msg_id": bot_msg_id}
 
@@ -1009,18 +1074,29 @@ async def edit_msg(conv_id: str, msg_id: str, body: EditMsgIn):
 @app.post("/api/convs/{conv_id}/msgs/{msg_id}/retry")
 async def retry_msg(conv_id: str, msg_id: str):
     conn = db()
-    row = conn.execute(
-        "SELECT content FROM msgs WHERE conv_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1",
-        (conv_id,),
-    ).fetchone()
-    last_user = _row_val(row, "content", "Continue")
-    reply, prov = await run_chat_turn(conn, conv_id, last_user, None)
+    last_user = "Continue"
+    try:
+        row = conn.execute(
+            "SELECT content FROM msgs WHERE conv_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1",
+            (conv_id,),
+        ).fetchone()
+        last_user = _row_val(row, "content", "Continue") or "Continue"
+    except Exception:
+        pass
+    try:
+        reply, prov = await run_chat_turn(conn, conv_id, last_user, None)
+    except Exception as e:
+        conn.close()
+        return JSONResponse(status_code=502, content={"detail": f"LLM error: {e}"})
     bot_msg_id = str(uuid.uuid4())
-    conn.execute(
-        "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, '', ?)",
-        (bot_msg_id, conv_id, reply, prov, datetime.now(timezone.utc).isoformat()),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO msgs (id, conv_id, role, content, provider, image_data, created_at) VALUES (?, ?, 'assistant', ?, ?, '', ?)",
+            (bot_msg_id, conv_id, reply, prov, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    except Exception:
+        pass
     conn.close()
     return {"reply": reply, "provider": prov, "bot_msg_id": bot_msg_id}
 
@@ -1033,36 +1109,56 @@ WEB_HTML = """<!doctype html>
   <link rel="manifest" href="/manifest.json" />
   <title>AMBAN.AI</title>
   <style>
-    :root{--bg:#0b0f17;--panel:#121826;--line:rgba(255,255,255,.1);--text:#f1f5f9;--muted:#94a3b8;--accent:#10b981;}
+    :root{
+      --bg:#070b14;--panel:rgba(16,24,40,.92);--card:rgba(21,31,52,.94);
+      --line:rgba(255,255,255,.11);--text:#f1f5f9;--muted:#94a3b8;
+      --accent:#10b981;--amber:#f59e0b;--user:#2563eb;
+    }
     *{box-sizing:border-box}
-    body{margin:0;height:100dvh;display:flex;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif}
-    .wm{position:fixed;inset:0;display:grid;place-items:center;pointer-events:none;font-size:clamp(32px,8vw,72px);font-weight:900;letter-spacing:.2em;color:rgba(255,255,255,.03);transform:rotate(-16deg);z-index:0}
-    aside{width:270px;border-right:1px solid var(--line);background:rgba(18,24,38,.92);padding:12px;display:flex;flex-direction:column;gap:8px;z-index:2}
-    .conv{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-radius:10px;cursor:pointer;font-size:13px;border:1px solid transparent}
-    .conv:hover,.conv.active{background:rgba(16,185,129,.12);border-color:rgba(16,185,129,.35)}
+    body{
+      margin:0;height:100dvh;display:flex;color:var(--text);font-family:system-ui,-apple-system,sans-serif;
+      background:
+        radial-gradient(circle at 85% 0%,rgba(245,158,11,.13),transparent 36%),
+        radial-gradient(circle at 12% 10%,rgba(16,185,129,.15),transparent 40%),
+        var(--bg);
+    }
+    .wm{position:fixed;inset:0;display:grid;place-items:center;pointer-events:none;font-size:clamp(30px,8vw,72px);font-weight:900;letter-spacing:.22em;color:rgba(255,255,255,.032);transform:rotate(-16deg);z-index:0}
+    aside{width:275px;border-right:1px solid var(--line);background:var(--panel);padding:12px;display:flex;flex-direction:column;gap:8px;z-index:2;backdrop-filter:blur(14px)}
+    .conv{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:9px 11px;border-radius:12px;cursor:pointer;font-size:13px;border:1px solid transparent;background:rgba(255,255,255,.02)}
+    .conv:hover,.conv.active{background:rgba(16,185,129,.14);border-color:rgba(16,185,129,.38)}
     .del{background:none;border:none;color:#fca5a5;cursor:pointer;font-size:12px}
     main{flex:1;display:flex;flex-direction:column;min-width:0;z-index:1}
-    header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--line);background:rgba(11,15,23,.88);backdrop-filter:blur(10px)}
-    .robot{display:flex;align-items:center;gap:10px;font-weight:800}
-    .bot-face{width:34px;height:34px;border-radius:10px;background:var(--accent);color:#03130e;display:grid;place-items:center;font-weight:900}
-    body.busy .bot-face{animation:pulse .8s infinite alternate}
-    @keyframes pulse{from{transform:scale(1)}to{transform:scale(1.14)}}
-    #msgs{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
-    .msg{max-width:82%;padding:11px 14px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
-    .user{align-self:flex-end;background:#2563eb}
-    .assistant{align-self:flex-start;background:var(--panel);border:1px solid var(--line)}
-    .msg img{max-width:100%;border-radius:10px;margin-top:8px;display:block}
-    .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
-    .btn{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}
-    .btn.primary{background:var(--accent);color:#03130e;font-weight:700;border:none}
-    #previewBar{display:none;align-items:center;gap:8px;padding:6px 12px;border-top:1px solid var(--line);background:rgba(18,24,38,.95);font-size:12px}
-    #previewBar img{width:42px;height:42px;object-fit:cover;border-radius:8px}
-    form{display:flex;gap:6px;padding:10px 12px;border-top:1px solid var(--line);background:var(--panel);align-items:center;flex-wrap:nowrap}
-    input[type="text"],input:not([type]){flex:1;min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:15px}
+    header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--line);background:rgba(7,11,20,.84);backdrop-filter:blur(14px)}
+    .robot{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:.02em}
+    .bot-svg{width:42px;height:42px;filter:drop-shadow(0 0 10px rgba(16,185,129,.35))}
+    .bot-ant{transform-origin:32px 14px;animation:ant 2.6s ease-in-out infinite}
+    .bot-eye{transform-origin:center;animation:blink 4.2s infinite}
+    .bot-mouth{transition:all .2s}
+    body.busy .bot-svg{animation:bob .65s ease-in-out infinite alternate}
+    body.busy .bot-mouth{stroke:var(--amber)}
+    @keyframes ant{0%,100%{transform:rotate(-8deg)}50%{transform:rotate(8deg)}}
+    @keyframes blink{0%,92%,100%{transform:scaleY(1)}96%{transform:scaleY(.1)}}
+    @keyframes bob{from{transform:translateY(0) scale(1)}to{transform:translateY(-2px) scale(1.08)}}
+    .pill{font-size:11px;color:var(--accent);background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.3);padding:2px 8px;border-radius:999px;margin-left:4px}
+    body.busy .pill{color:var(--amber);background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.35)}
+    #msgs{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:11px}
+    .msg{max-width:84%;padding:12px 15px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.58}
+    .user{align-self:flex-end;background:linear-gradient(135deg,#2563eb,#1d4ed8);box-shadow:0 8px 20px rgba(37,99,235,.22)}
+    .assistant{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--accent)}
+    .msg img{max-width:100%;border-radius:12px;margin-top:8px;display:block}
+    .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+    .btn{background:rgba(255,255,255,.05);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:7px 10px;font-size:12px;cursor:pointer;text-decoration:none}
+    .btn:hover{border-color:rgba(16,185,129,.45)}
+    .btn.primary{background:var(--accent);color:#03130e;font-weight:800;border:none}
+    #previewBar{display:none;align-items:center;gap:8px;padding:7px 12px;border-top:1px solid var(--line);background:var(--panel);font-size:12px}
+    #previewBar img{width:44px;height:44px;object-fit:cover;border-radius:8px}
+    form{display:flex;gap:6px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:var(--panel);align-items:center;backdrop-filter:blur(14px)}
+    input[type="text"],input:not([type]){flex:1;min-width:0;background:rgba(7,11,20,.9);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 13px;font-size:15px;outline:none}
+    input:focus{border-color:var(--accent)}
     .modal{display:none;position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.72);align-items:center;justify-content:center;padding:16px}
     .modal.open{display:flex}
-    .modal-box{width:100%;max-width:420px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:10px}
-    textarea{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:14px}
+    .modal-box{width:100%;max-width:420px;background:#101828;border:1px solid var(--line);border-radius:18px;padding:16px;display:flex;flex-direction:column;gap:10px}
+    textarea{width:100%;background:#070b14;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:10px;font-size:14px}
     @media(max-width:760px){aside{display:none}}
   </style>
 </head>
@@ -1070,16 +1166,32 @@ WEB_HTML = """<!doctype html>
   <div class="wm">OWNER • UTHU</div>
   <aside>
     <button class="btn primary" onclick="newConv()">+ New Chat</button>
-    <div id="convList" style="overflow-y:auto;display:flex;flex-direction:column;gap:4px;"></div>
+    <div id="convList" style="overflow-y:auto;display:flex;flex-direction:column;gap:5px;"></div>
     <div style="margin-top:auto;font-size:12px;color:var(--muted);">Alarms / Tasks</div>
-    <div id="taskList" style="max-height:180px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;"></div>
+    <div id="taskList" style="max-height:180px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;"></div>
   </aside>
   <main>
     <header>
-      <div class="robot"><div class="bot-face">AI</div><span>AMBAN.AI</span></div>
+      <div class="robot">
+        <svg class="bot-svg" viewBox="0 0 64 64" aria-hidden="true">
+          <g class="bot-ant">
+            <line x1="32" y1="16" x2="32" y2="6" stroke="#10b981" stroke-width="3" stroke-linecap="round"/>
+            <circle cx="32" cy="5" r="3.5" fill="#f59e0b"/>
+          </g>
+          <rect x="12" y="16" width="40" height="36" rx="12" fill="#132036" stroke="#10b981" stroke-width="2.5"/>
+          <rect x="18" y="24" width="28" height="16" rx="7" fill="#070b14"/>
+          <circle class="bot-eye" cx="25" cy="32" r="3.5" fill="#10b981"/>
+          <circle class="bot-eye" cx="39" cy="32" r="3.5" fill="#10b981"/>
+          <path class="bot-mouth" d="M24 46 Q32 51 40 46" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <span>AMBAN.AI</span>
+          <span class="pill" id="statusPill">LIVE</span>
+        </div>
+      </div>
       <div style="display:flex;gap:6px;">
-        <button class="btn" onclick="openStudio()">🎨</button>
-        <button class="btn" onclick="copyLink()">🔗</button>
+        <button class="btn" onclick="openStudio()" title="Image Studio">🎨</button>
+        <button class="btn" onclick="copyLink()" title="Copy Link">🔗</button>
         <button class="btn" onclick="newConv()">New</button>
       </div>
     </header>
@@ -1114,19 +1226,21 @@ WEB_HTML = """<!doctype html>
   <script>
     let convId=null, rec=null, listening=false, pendingImg=null;
     if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
+    function setBusy(on){document.body.classList.toggle('busy',on);document.getElementById('statusPill').textContent=on?'THINKING':'LIVE';}
     function copyLink(){navigator.clipboard?.writeText(location.href);}
     function speak(t){if(!('speechSynthesis' in window))return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(String(t||'').slice(0,600));u.lang=/[\\u0D00-\\u0D7F]/.test(t)?'ml-IN':'en-US';speechSynthesis.speak(u);}
-    function onPickImg(e){const f=e.target.files?.[0];if(!f)return;const r=new FileReader();r.onload=()=>{pendingImg=r.result;document.getElementById('previewImg').src=pendingImg;document.getElementById('previewBar').style.display='flex';};r.readAsDataURL(f);}
+    async function safeJson(r){const txt=await r.text();try{return JSON.parse(txt);}catch{return {detail:txt||('HTTP '+r.status)};}}
+    function onPickImg(e){const f=e.target.files?.[0];if(!f)return;const rd=new FileReader();rd.onload=()=>{pendingImg=rd.result;document.getElementById('previewImg').src=pendingImg;document.getElementById('previewBar').style.display='flex';};rd.readAsDataURL(f);}
     function clearPendingImg(){pendingImg=null;document.getElementById('imgFile').value='';document.getElementById('camFile').value='';document.getElementById('previewBar').style.display='none';}
     function openStudio(){document.getElementById('studioModal').classList.add('open');}
     function closeStudio(){document.getElementById('studioModal').classList.remove('open');}
-    async function runStudio(){const p=document.getElementById('studioPrompt').value.trim();if(!p)return;closeStudio();document.body.classList.add('busy');const w=renderMsg({role:'assistant',content:'Generating image...'});try{const r=await fetch('/api/generate-image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Failed');w.remove();renderMsg({role:'assistant',content:'Generated: '+p,image_data:d.image_data});}catch(err){w.textContent='Error: '+err.message;}finally{document.body.classList.remove('busy');}}
-    async function loadConvs(){const r=await fetch('/api/convs');const arr=await r.json();const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');const sp=document.createElement('span');sp.textContent=c.title||'Chat';sp.style.flex='1';sp.onclick=()=>openConv(c.id);const del=document.createElement('button');del.className='del';del.textContent='✕';del.onclick=async ev=>{ev.stopPropagation();await fetch('/api/convs/'+c.id,{method:'DELETE'});if(convId===c.id)newConv();loadConvs();};d.append(sp,del);el.appendChild(d);});}
-    async function loadTasks(){const r=await fetch('/api/tasks');const arr=await r.json();const el=document.getElementById('taskList');el.innerHTML='';arr.forEach(t=>{const d=document.createElement('div');d.className='conv';d.textContent=(t.due_at?new Date(t.due_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' ':'')+t.title;d.onclick=async()=>{await fetch('/api/tasks/'+t.id,{method:'DELETE'});loadTasks();};el.appendChild(d);});}
-    function renderMsg(m){const d=document.createElement('div');d.className='msg '+m.role;d.textContent=m.content||'';if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}if(m.role==='user'&&m.id){const a=document.createElement('div');a.className='acts';const e=document.createElement('button');e.className='btn';e.textContent='Edit';e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});openConv(convId);};a.appendChild(e);d.appendChild(a);}if(m.role==='assistant'&&m.content){const a=document.createElement('div');a.className='acts';const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);const cp=document.createElement('button');cp.className='btn';cp.textContent='Copy';cp.onclick=()=>navigator.clipboard?.writeText(m.content);const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=async()=>{if(!convId||!m.id)return;await fetch(`/api/convs/${convId}/msgs/${m.id}/retry`,{method:'POST'});openConv(convId);};a.append(s,cp,rt);if(m.image_data){const dl=document.createElement('a');dl.className='btn';dl.href=m.image_data;dl.download='amban.png';dl.textContent='⬇ Download';a.appendChild(dl);}d.appendChild(a);}const box=document.getElementById('msgs');box.appendChild(d);box.scrollTop=box.scrollHeight;return d;}
-    async function openConv(id){convId=id;const r=await fetch(`/api/convs/${id}/msgs`);const arr=await r.json();document.getElementById('msgs').innerHTML='';arr.forEach(renderMsg);loadConvs();}
+    async function runStudio(){const p=document.getElementById('studioPrompt').value.trim();if(!p)return;closeStudio();setBusy(true);const w=renderMsg({role:'assistant',content:'Generating image...'});try{const r=await fetch('/api/generate-image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});const d=await safeJson(r);if(!r.ok)throw new Error(d.detail||'Failed');w.remove();renderMsg({role:'assistant',content:'Generated: '+p,image_data:d.image_data});}catch(err){w.textContent='Error: '+err.message;}finally{setBusy(false);}}
+    async function loadConvs(){try{const r=await fetch('/api/convs');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');const sp=document.createElement('span');sp.textContent=c.title||'Chat';sp.style.flex='1';sp.onclick=()=>openConv(c.id);const del=document.createElement('button');del.className='del';del.textContent='✕';del.onclick=async ev=>{ev.stopPropagation();await fetch('/api/convs/'+c.id,{method:'DELETE'});if(convId===c.id)newConv();loadConvs();};d.append(sp,del);el.appendChild(d);});}catch{}}
+    async function loadTasks(){try{const r=await fetch('/api/tasks');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('taskList');el.innerHTML='';arr.forEach(t=>{const d=document.createElement('div');d.className='conv';d.textContent=(t.due_at?new Date(t.due_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' ':'')+t.title;d.onclick=async()=>{await fetch('/api/tasks/'+t.id,{method:'DELETE'});loadTasks();};el.appendChild(d);});}catch{}}
+    function renderMsg(m){const d=document.createElement('div');d.className='msg '+m.role;d.textContent=m.content||'';if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}if(m.role==='user'&&m.id){const a=document.createElement('div');a.className='acts';const e=document.createElement('button');e.className='btn';e.textContent='Edit';e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;setBusy(true);try{const r=await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});const dta=await safeJson(r);if(!r.ok)throw new Error(dta.detail||'Edit failed');openConv(convId);}catch(err){alert(err.message);}finally{setBusy(false);}};a.appendChild(e);d.appendChild(a);}if(m.role==='assistant'&&m.content){const a=document.createElement('div');a.className='acts';const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);const cp=document.createElement('button');cp.className='btn';cp.textContent='Copy';cp.onclick=()=>navigator.clipboard?.writeText(m.content);const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=async()=>{if(!convId||!m.id)return;setBusy(true);try{const r=await fetch(`/api/convs/${convId}/msgs/${m.id}/retry`,{method:'POST'});const dta=await safeJson(r);if(!r.ok)throw new Error(dta.detail||'Retry failed');openConv(convId);}catch(err){alert(err.message);}finally{setBusy(false);}};a.append(s,cp,rt);if(m.image_data){const dl=document.createElement('a');dl.className='btn';dl.href=m.image_data;dl.download='amban.png';dl.textContent='⬇ Download';a.appendChild(dl);}d.appendChild(a);}const box=document.getElementById('msgs');box.appendChild(d);box.scrollTop=box.scrollHeight;return d;}
+    async function openConv(id){convId=id;const r=await fetch(`/api/convs/${id}/msgs`);const arr=await safeJson(r);document.getElementById('msgs').innerHTML='';if(Array.isArray(arr))arr.forEach(renderMsg);loadConvs();}
     function newConv(){convId=null;clearPendingImg();document.getElementById('msgs').innerHTML='';loadConvs();}
-    async function sendMsg(e){e.preventDefault();const inp=document.getElementById('inp');const msg=inp.value.trim();if(!msg&&!pendingImg)return;const img=pendingImg;inp.value='';clearPendingImg();renderMsg({role:'user',content:msg,image_data:img});const w=renderMsg({role:'assistant',content:'Thinking...'});document.body.classList.add('busy');try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg,image_data:img})});const data=await r.json();convId=data.conv_id||convId;w.remove();renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});loadConvs();loadTasks();}catch(err){w.textContent='Error: '+err.message;}finally{document.body.classList.remove('busy');}}
+    async function sendMsg(e){e.preventDefault();const inp=document.getElementById('inp');const msg=inp.value.trim();if(!msg&&!pendingImg)return;const img=pendingImg;inp.value='';clearPendingImg();renderMsg({role:'user',content:msg,image_data:img});const w=renderMsg({role:'assistant',content:'Thinking...'});setBusy(true);try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg,image_data:img})});const data=await safeJson(r);if(!r.ok)throw new Error(data.detail||'Request failed');convId=data.conv_id||convId;w.remove();renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});loadConvs();loadTasks();}catch(err){w.textContent='Error: '+err.message;}finally{setBusy(false);}}
     function toggleMic(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR)return alert('Mic not supported');if(listening&&rec){rec.stop();return;}rec=new SR();rec.lang='ml-IN';rec.onstart=()=>{listening=true;document.getElementById('micBtn').textContent='⏹️';};rec.onresult=ev=>{document.getElementById('inp').value=ev.results[0][0].transcript;};rec.onend=()=>{listening=false;document.getElementById('micBtn').textContent='🎤';};rec.start();}
     loadConvs();loadTasks();
   </script>
