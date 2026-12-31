@@ -69,6 +69,8 @@ WEATHER_WORDS = (
 CACHED_GEMINI_MODELS: list[str] = []
 CACHED_GEMINI_TS = 0.0
 CACHED_GROQ_MODEL: str | None = None
+CACHED_GROQ_MODELS_LIST: list[str] = []
+CACHED_GROQ_TS = 0.0
 LAST_CLEANUP_TS = 0.0
 CLEANUP_INTERVAL_SEC = 6 * 3600
 
@@ -89,7 +91,7 @@ PIN_RE = re.compile(r"\b([1-9][0-9]{5})\b")
 
 def build_http_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        timeout=httpx.Timeout(25.0, connect=5.0),
+        timeout=httpx.Timeout(22.0, connect=5.0),
         limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
         follow_redirects=True,
         trust_env=False,
@@ -394,7 +396,7 @@ async def geocode_weather_place(place: str) -> tuple[float, float, str] | None:
         r = await client.get(
             "https://geocoding-api.open-meteo.com/v1/search",
             params={"name": place, "count": 1, "language": "en", "format": "json"},
-            timeout=5.0,
+            timeout=3.5,
         )
         r.raise_for_status()
         res = r.json().get("results") or []
@@ -410,7 +412,7 @@ async def geocode_weather_place(place: str) -> tuple[float, float, str] | None:
 async def fetch_wttr_backup(place: str) -> str | None:
     client = get_http()
     try:
-        r = await client.get(f"https://wttr.in/{quote(place)}?format=j1", timeout=6.0)
+        r = await client.get(f"https://wttr.in/{quote(place)}?format=j1", timeout=5.5)
         r.raise_for_status()
         cur = ((r.json().get("current_condition") or [{}])[0])
         if "temp_C" not in cur:
@@ -449,7 +451,7 @@ async def get_direct_weather_reply(user_message: str) -> str:
                     "current": "temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m",
                     "timezone": "Asia/Kolkata",
                 },
-                timeout=6.5,
+                timeout=3.5,
             )
             r.raise_for_status()
             cur = r.json().get("current") or {}
@@ -658,8 +660,8 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
     forced = clean_secret(os.getenv("GEMINI_MODEL")).removeprefix("models/")
     defaults = [
         "gemini-2.5-flash",
-        "gemini-2.0-flash",
         "gemini-2.0-flash-lite",
+        "gemini-2.0-flash",
         "gemini-flash-latest",
     ]
     if force_refresh or not CACHED_GEMINI_MODELS or (now - CACHED_GEMINI_TS) > 1800:
@@ -699,18 +701,58 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
     return CACHED_GEMINI_MODELS
 
 
-async def pick_groq_models(key: str) -> list[str]:
+async def discover_groq_models(key: str, force_refresh: bool = False) -> list[str]:
+    global CACHED_GROQ_MODELS_LIST, CACHED_GROQ_TS
+    now = time.monotonic()
+    if not force_refresh and CACHED_GROQ_MODELS_LIST and (now - CACHED_GROQ_TS) < 1800:
+        return CACHED_GROQ_MODELS_LIST
+    client = get_http()
+    found: list[str] = []
+    try:
+        r = await client.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=5.0,
+        )
+        r.raise_for_status()
+        data = r.json().get("data") or []
+        ids = [m.get("id", "") for m in data if isinstance(m, dict) and m.get("id")]
+        preferred = (
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "llama3-70b-8192",
+            "llama3-8b-8192",
+        )
+        for p in preferred:
+            if p in ids and p not in found:
+                found.append(p)
+        for mid in ids:
+            low = mid.lower()
+            if ("llama" in low or "qwen" in low or "deepseek" in low) and "guard" not in low and "whisper" not in low and mid not in found:
+                found.append(mid)
+    except Exception:
+        found = list(GROQ_SAFE_MODELS)
+    CACHED_GROQ_MODELS_LIST = found[:4] or list(GROQ_SAFE_MODELS)
+    CACHED_GROQ_TS = now
+    return CACHED_GROQ_MODELS_LIST
+
+
+async def pick_groq_models(key: str, force_refresh: bool = False) -> list[str]:
     global CACHED_GROQ_MODEL
     forced = clean_secret(os.getenv("GROQ_MODEL"))
     models: list[str] = []
-    if forced and "gemma2" not in forced:
+    if forced and "gemma2" not in forced and not force_refresh:
         models.append(forced)
-    if CACHED_GROQ_MODEL and "gemma2" not in CACHED_GROQ_MODEL and CACHED_GROQ_MODEL not in models:
+    if CACHED_GROQ_MODEL and "gemma2" not in CACHED_GROQ_MODEL and CACHED_GROQ_MODEL not in models and not force_refresh:
         models.append(CACHED_GROQ_MODEL)
     for m in GROQ_SAFE_MODELS:
         if m not in models:
             models.append(m)
-    return models[:2]
+    if force_refresh:
+        for m in await discover_groq_models(key, force_refresh=True):
+            if m not in models:
+                models.append(m)
+    return models[:4]
 
 
 async def ask_gemini(prompt: str, system: str, image_data: str | None = None) -> tuple[str, str]:
@@ -735,9 +777,11 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
             continue
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
-            r = await client.post(url, params={"key": key}, json=payload, timeout=22.0)
+            r = await client.post(url, params={"key": key}, json=payload, timeout=12.0)
             if r.status_code in (400, 404, 429, 503):
                 last_err = f"{model}: HTTP {r.status_code}"
+                if r.status_code in (429, 503):
+                    await asyncio.sleep(0.5)
                 if r.status_code == 404 and idx == 0:
                     candidates = await get_gemini_candidates(key, force_refresh=True)
                 continue
@@ -765,39 +809,49 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[s
     key = clean_secret(os.getenv("GROQ_API_KEY"))
     if not key:
         raise RuntimeError("Missing GROQ_API_KEY")
-    models = await pick_groq_models(key)
+    models = await pick_groq_models(key, force_refresh=False)
     client = get_http()
     last_err = ""
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    for model in models:
-        model = clean_secret(model)
-        try:
-            r = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": model,
-                    "temperature": 0.25,
-                    "max_tokens": 2048,
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-                },
-                timeout=14.0,
-            )
-            if r.status_code in (400, 404, 429, 503):
-                last_err = f"{model}: HTTP {r.status_code}"
-                if CACHED_GROQ_MODEL == model:
-                    CACHED_GROQ_MODEL = None
+    refreshed = False
+
+    while True:
+        for model in models:
+            model = clean_secret(model)
+            try:
+                r = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "temperature": 0.25,
+                        "max_tokens": 2048,
+                        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                    },
+                    timeout=12.0,
+                )
+                if r.status_code in (400, 404, 429, 503):
+                    last_err = f"{model}: HTTP {r.status_code}"
+                    if CACHED_GROQ_MODEL == model:
+                        CACHED_GROQ_MODEL = None
+                    if r.status_code in (429, 503):
+                        await asyncio.sleep(0.4)
+                    continue
+                r.raise_for_status()
+                reply = clean_ai_reply(r.json()["choices"][0]["message"]["content"])
+                if not reply or looks_arabic_heavy(reply) or has_repetition_loop(reply):
+                    last_err = f"{model}: quality check failed"
+                    continue
+                CACHED_GROQ_MODEL = model
+                return reply, f"groq:{model}"
+            except Exception as e:
+                last_err = f"{model}: {type(e).__name__}"
                 continue
-            r.raise_for_status()
-            reply = clean_ai_reply(r.json()["choices"][0]["message"]["content"])
-            if not reply or looks_arabic_heavy(reply) or has_repetition_loop(reply):
-                last_err = f"{model}: quality check failed"
-                continue
-            CACHED_GROQ_MODEL = model
-            return reply, f"groq:{model}"
-        except Exception as e:
-            last_err = f"{model}: {type(e).__name__}"
+        if not refreshed:
+            refreshed = True
+            models = await pick_groq_models(key, force_refresh=True)
             continue
+        break
     raise RuntimeError(last_err or "All Groq models failed")
 
 
@@ -979,10 +1033,12 @@ def healthz():
 
 @app.post("/api/models/reset")
 def reset_models():
-    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS, CACHED_GROQ_MODEL
+    global CACHED_GEMINI_MODELS, CACHED_GEMINI_TS, CACHED_GROQ_MODEL, CACHED_GROQ_MODELS_LIST, CACHED_GROQ_TS
     CACHED_GEMINI_MODELS = []
     CACHED_GEMINI_TS = 0.0
     CACHED_GROQ_MODEL = None
+    CACHED_GROQ_MODELS_LIST = []
+    CACHED_GROQ_TS = 0.0
     WEATHER_CACHE.clear()
     return {"ok": True}
 
