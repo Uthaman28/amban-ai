@@ -307,6 +307,51 @@ def _cache_image(key: str, data_url: str, prov: str):
     IMAGE_CACHE[key] = (now, data_url, prov)
 
 
+def weather_desc(code) -> str:
+    mapping = {
+        0: "Clear sky",
+        1: "Mainly clear",
+        2: "Partly cloudy",
+        3: "Overcast",
+        45: "Foggy",
+        51: "Light drizzle",
+        61: "Light rain",
+        63: "Moderate rain",
+        65: "Heavy rain",
+        80: "Rain showers",
+        95: "Thunderstorm",
+    }
+    try:
+        return mapping.get(int(code), f"Code {code}")
+    except Exception:
+        return "Unknown"
+
+
+async def fetch_weather_tvm() -> str:
+    client = get_http()
+    try:
+        r = await client.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": 8.5241,
+                "longitude": 76.9366,
+                "current": "temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m",
+                "timezone": "Asia/Kolkata",
+            },
+            timeout=3.5,
+        )
+        r.raise_for_status()
+        cur = r.json().get("current") or {}
+        desc = weather_desc(cur.get("weather_code"))
+        return (
+            f"Verified TVM Weather: {desc}, temp={cur.get('temperature_2m')}C, "
+            f"humidity={cur.get('relative_humidity_2m')}%, rain={cur.get('precipitation')}mm, "
+            f"wind={cur.get('wind_speed_10m')} km/h"
+        )
+    except Exception:
+        return ""
+
+
 async def fetch_pincode_info(pin: str) -> str:
     client = get_http()
     try:
@@ -437,6 +482,11 @@ def parse_reminder_from_text(text: str) -> tuple[str, str] | None:
     title = re.sub(r"\b\d{1,2}(?::\d{2})?\s*(am|pm)\b", " ", title, flags=re.IGNORECASE)
     title = " ".join(title.split()).strip() or "Alarm / Reminder"
     return title[:160], due_iso
+
+
+def wants_weather(text: str) -> bool:
+    low = (text or "").lower()
+    return any(k in low for k in ("weather", "whether", "mazha", "rain", "temp", "temperature", "choodu", "humidity"))
 
 
 def wants_web_search(text: str) -> bool:
@@ -707,7 +757,7 @@ def build_system_prompt() -> str:
         f"You are {APP_NAME}, a fast, candid bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
         "Rules: 1) Never fabricate PIN codes, routes, prices, or live facts. "
-        "2) Use Verified India Post / Verified Route when provided. "
+        "2) Use Verified TVM Weather, Verified India Post, or Verified Route directly when provided. "
         "3) Reply concisely in natural Malayalam, Manglish, or English with zero filler."
     )
 
@@ -721,6 +771,11 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
     recent = list(reversed(recent))
 
     live_ctx = []
+    if wants_weather(user_message or ""):
+        w_info = await fetch_weather_tvm()
+        if w_info:
+            live_ctx.append(w_info)
+
     pins = PIN_RE.findall(user_message or "")
     if pins:
         live_ctx.append(await fetch_pincode_info(pins[0]))
@@ -1000,8 +1055,14 @@ WEB_HTML = """<!doctype html>
     .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
     .btn{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}
     .btn.primary{background:var(--accent);color:#03130e;font-weight:700;border:none}
-    form{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:var(--panel);align-items:center}
-    input[type="text"],input:not([type]){flex:1;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:15px}
+    #previewBar{display:none;align-items:center;gap:8px;padding:6px 12px;border-top:1px solid var(--line);background:rgba(18,24,38,.95);font-size:12px}
+    #previewBar img{width:42px;height:42px;object-fit:cover;border-radius:8px}
+    form{display:flex;gap:6px;padding:10px 12px;border-top:1px solid var(--line);background:var(--panel);align-items:center;flex-wrap:nowrap}
+    input[type="text"],input:not([type]){flex:1;min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:15px}
+    .modal{display:none;position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.72);align-items:center;justify-content:center;padding:16px}
+    .modal.open{display:flex}
+    .modal-box{width:100%;max-width:420px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:10px}
+    textarea{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px;font-size:14px}
     @media(max-width:760px){aside{display:none}}
   </style>
 </head>
@@ -1017,31 +1078,55 @@ WEB_HTML = """<!doctype html>
     <header>
       <div class="robot"><div class="bot-face">AI</div><span>AMBAN.AI</span></div>
       <div style="display:flex;gap:6px;">
+        <button class="btn" onclick="openStudio()">🎨</button>
         <button class="btn" onclick="copyLink()">🔗</button>
         <button class="btn" onclick="newConv()">New</button>
       </div>
     </header>
     <div id="msgs"></div>
+    <div id="previewBar">
+      <img id="previewImg" alt="preview" />
+      <span style="flex:1;">Image attached</span>
+      <button type="button" class="btn" onclick="clearPendingImg()">✕</button>
+    </div>
     <form onsubmit="sendMsg(event)">
       <input type="file" id="imgFile" accept="image/*" style="display:none" onchange="onPickImg(event)" />
-      <button type="button" class="btn" onclick="document.getElementById('imgFile').click()">📎</button>
-      <button type="button" class="btn" id="micBtn" onclick="toggleMic()">🎤</button>
-      <input id="inp" placeholder="Message AMBAN.AI or /img ..." />
+      <input type="file" id="camFile" accept="image/*" capture="environment" style="display:none" onchange="onPickImg(event)" />
+      <button type="button" class="btn" onclick="document.getElementById('imgFile').click()" title="Gallery">📎</button>
+      <button type="button" class="btn" onclick="document.getElementById('camFile').click()" title="Camera">📷</button>
+      <button type="button" class="btn" id="micBtn" onclick="toggleMic()" title="Voice">🎤</button>
+      <input id="inp" placeholder="Weather, PIN, route, alarm, or /img ..." />
       <button class="btn primary" type="submit">Send</button>
     </form>
   </main>
+
+  <div id="studioModal" class="modal" onclick="if(event.target===this)closeStudio()">
+    <div class="modal-box">
+      <div style="font-weight:800;">Image Studio</div>
+      <textarea id="studioPrompt" rows="3" placeholder="Kerala bus in heavy rain, cinematic lighting..."></textarea>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button type="button" class="btn" onclick="closeStudio()">Cancel</button>
+        <button type="button" class="btn primary" onclick="runStudio()">Generate</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let convId=null, rec=null, listening=false, pendingImg=null;
     if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
     function copyLink(){navigator.clipboard?.writeText(location.href);}
     function speak(t){if(!('speechSynthesis' in window))return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(String(t||'').slice(0,600));u.lang=/[\\u0D00-\\u0D7F]/.test(t)?'ml-IN':'en-US';speechSynthesis.speak(u);}
-    function onPickImg(e){const f=e.target.files?.[0];if(!f)return;const r=new FileReader();r.onload=()=>{pendingImg=r.result;};r.readAsDataURL(f);}
+    function onPickImg(e){const f=e.target.files?.[0];if(!f)return;const r=new FileReader();r.onload=()=>{pendingImg=r.result;document.getElementById('previewImg').src=pendingImg;document.getElementById('previewBar').style.display='flex';};r.readAsDataURL(f);}
+    function clearPendingImg(){pendingImg=null;document.getElementById('imgFile').value='';document.getElementById('camFile').value='';document.getElementById('previewBar').style.display='none';}
+    function openStudio(){document.getElementById('studioModal').classList.add('open');}
+    function closeStudio(){document.getElementById('studioModal').classList.remove('open');}
+    async function runStudio(){const p=document.getElementById('studioPrompt').value.trim();if(!p)return;closeStudio();document.body.classList.add('busy');const w=renderMsg({role:'assistant',content:'Generating image...'});try{const r=await fetch('/api/generate-image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:p})});const d=await r.json();if(!r.ok)throw new Error(d.detail||'Failed');w.remove();renderMsg({role:'assistant',content:'Generated: '+p,image_data:d.image_data});}catch(err){w.textContent='Error: '+err.message;}finally{document.body.classList.remove('busy');}}
     async function loadConvs(){const r=await fetch('/api/convs');const arr=await r.json();const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');const sp=document.createElement('span');sp.textContent=c.title||'Chat';sp.style.flex='1';sp.onclick=()=>openConv(c.id);const del=document.createElement('button');del.className='del';del.textContent='✕';del.onclick=async ev=>{ev.stopPropagation();await fetch('/api/convs/'+c.id,{method:'DELETE'});if(convId===c.id)newConv();loadConvs();};d.append(sp,del);el.appendChild(d);});}
     async function loadTasks(){const r=await fetch('/api/tasks');const arr=await r.json();const el=document.getElementById('taskList');el.innerHTML='';arr.forEach(t=>{const d=document.createElement('div');d.className='conv';d.textContent=(t.due_at?new Date(t.due_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' ':'')+t.title;d.onclick=async()=>{await fetch('/api/tasks/'+t.id,{method:'DELETE'});loadTasks();};el.appendChild(d);});}
-    function renderMsg(m){const d=document.createElement('div');d.className='msg '+m.role;d.textContent=m.content||'';if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}if(m.role==='user'&&m.id){const a=document.createElement('div');a.className='acts';const e=document.createElement('button');e.className='btn';e.textContent='Edit';e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});openConv(convId);};a.appendChild(e);d.appendChild(a);}if(m.role==='assistant'&&m.content){const a=document.createElement('div');a.className='acts';const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=async()=>{if(!convId||!m.id)return;await fetch(`/api/convs/${convId}/msgs/${m.id}/retry`,{method:'POST'});openConv(convId);};a.append(s,rt);if(m.image_data){const dl=document.createElement('a');dl.className='btn';dl.href=m.image_data;dl.download='amban.png';dl.textContent='⬇ Download';a.appendChild(dl);}d.appendChild(a);}const box=document.getElementById('msgs');box.appendChild(d);box.scrollTop=box.scrollHeight;return d;}
+    function renderMsg(m){const d=document.createElement('div');d.className='msg '+m.role;d.textContent=m.content||'';if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}if(m.role==='user'&&m.id){const a=document.createElement('div');a.className='acts';const e=document.createElement('button');e.className='btn';e.textContent='Edit';e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});openConv(convId);};a.appendChild(e);d.appendChild(a);}if(m.role==='assistant'&&m.content){const a=document.createElement('div');a.className='acts';const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);const cp=document.createElement('button');cp.className='btn';cp.textContent='Copy';cp.onclick=()=>navigator.clipboard?.writeText(m.content);const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=async()=>{if(!convId||!m.id)return;await fetch(`/api/convs/${convId}/msgs/${m.id}/retry`,{method:'POST'});openConv(convId);};a.append(s,cp,rt);if(m.image_data){const dl=document.createElement('a');dl.className='btn';dl.href=m.image_data;dl.download='amban.png';dl.textContent='⬇ Download';a.appendChild(dl);}d.appendChild(a);}const box=document.getElementById('msgs');box.appendChild(d);box.scrollTop=box.scrollHeight;return d;}
     async function openConv(id){convId=id;const r=await fetch(`/api/convs/${id}/msgs`);const arr=await r.json();document.getElementById('msgs').innerHTML='';arr.forEach(renderMsg);loadConvs();}
-    function newConv(){convId=null;pendingImg=null;document.getElementById('msgs').innerHTML='';loadConvs();}
-    async function sendMsg(e){e.preventDefault();const inp=document.getElementById('inp');const msg=inp.value.trim();if(!msg&&!pendingImg)return;const img=pendingImg;inp.value='';pendingImg=null;document.getElementById('imgFile').value='';renderMsg({role:'user',content:msg,image_data:img});const w=renderMsg({role:'assistant',content:'Thinking...'});document.body.classList.add('busy');try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg,image_data:img})});const data=await r.json();convId=data.conv_id||convId;w.remove();renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});loadConvs();loadTasks();}catch(err){w.textContent='Error: '+err.message;}finally{document.body.classList.remove('busy');}}
+    function newConv(){convId=null;clearPendingImg();document.getElementById('msgs').innerHTML='';loadConvs();}
+    async function sendMsg(e){e.preventDefault();const inp=document.getElementById('inp');const msg=inp.value.trim();if(!msg&&!pendingImg)return;const img=pendingImg;inp.value='';clearPendingImg();renderMsg({role:'user',content:msg,image_data:img});const w=renderMsg({role:'assistant',content:'Thinking...'});document.body.classList.add('busy');try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg,image_data:img})});const data=await r.json();convId=data.conv_id||convId;w.remove();renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});loadConvs();loadTasks();}catch(err){w.textContent='Error: '+err.message;}finally{document.body.classList.remove('busy');}}
     function toggleMic(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR)return alert('Mic not supported');if(listening&&rec){rec.stop();return;}rec=new SR();rec.lang='ml-IN';rec.onstart=()=>{listening=true;document.getElementById('micBtn').textContent='⏹️';};rec.onresult=ev=>{document.getElementById('inp').value=ev.results[0][0].transcript;};rec.onend=()=>{listening=false;document.getElementById('micBtn').textContent='🎤';};rec.start();}
     loadConvs();loadTasks();
   </script>
