@@ -45,7 +45,7 @@ POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 APP_NAME = "AMBAN.AI"
 
 BLOCKED_GEMINI = ("tts", "audio", "imagen", "veo", "embedding", "live", "native-audio")
-GROQ_SAFE_MODELS = ("llama-3.1-8b-instant", "llama-3.3-70b-versatile", "gemma2-9b-it")
+GROQ_SAFE_MODELS = ("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
 WEATHER_WORDS = (
     "weather",
     "whether",
@@ -83,7 +83,7 @@ PIN_RE = re.compile(r"\b([1-9][0-9]{5})\b")
 async def lifespan(app: FastAPI):
     global HTTP_CLIENT
     HTTP_CLIENT = httpx.AsyncClient(
-        timeout=httpx.Timeout(14.0, connect=4.0),
+        timeout=httpx.Timeout(25.0, connect=5.0),
         limits=httpx.Limits(max_connections=30, max_keepalive_connections=15),
         follow_redirects=True,
     )
@@ -107,7 +107,7 @@ app.add_middleware(
 
 def get_http() -> httpx.AsyncClient:
     if HTTP_CLIENT is None:
-        return httpx.AsyncClient(timeout=httpx.Timeout(14.0, connect=4.0), follow_redirects=True)
+        return httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0), follow_redirects=True)
     return HTTP_CLIENT
 
 
@@ -256,16 +256,8 @@ def has_repetition_loop(text: str) -> bool:
     if REPEAT_LOOP_RE.search(text):
         return True
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if len(lines) >= 4 and len(set(lines)) <= max(1, len(lines) // 3):
+    if len(lines) >= 6 and len(set(lines)) <= max(1, len(lines) // 4):
         return True
-    chunks = [text[i : i + 24] for i in range(0, max(0, len(text) - 24), 24)]
-    if len(chunks) >= 6 and (len(chunks) - len(set(chunks))) >= 3:
-        return True
-    words = text.split()
-    if len(words) >= 20:
-        trigrams = [" ".join(words[i : i + 3]) for i in range(len(words) - 2)]
-        if len(trigrams) - len(set(trigrams)) >= 5:
-            return True
     return False
 
 
@@ -387,7 +379,7 @@ async def geocode_weather_place(place: str) -> tuple[float, float, str] | None:
     client = get_http()
     try:
         r = await client.get(
-            "https://geocoding-api.open-meteo.com/v1/search",
+            "[https://geocoding-api.open-meteo.com/v1/search](https://geocoding-api.open-meteo.com/v1/search)",
             params={"name": place, "count": 1, "language": "en", "format": "json"},
             timeout=5.0,
         )
@@ -405,7 +397,7 @@ async def geocode_weather_place(place: str) -> tuple[float, float, str] | None:
 async def fetch_wttr_backup(place: str) -> str | None:
     client = get_http()
     try:
-        r = await client.get(f"https://wttr.in/{quote(place)}?format=j1", timeout=6.0)
+        r = await client.get(f"[https://wttr.in/](https://wttr.in/){quote(place)}?format=j1", timeout=6.0)
         r.raise_for_status()
         cur = ((r.json().get("current_condition") or [{}])[0])
         if "temp_C" not in cur:
@@ -437,7 +429,7 @@ async def get_direct_weather_reply(user_message: str) -> str:
         client = get_http()
         try:
             r = await client.get(
-                "https://api.open-meteo.com/v1/forecast",
+                "[https://api.open-meteo.com/v1/forecast](https://api.open-meteo.com/v1/forecast)",
                 params={
                     "latitude": lat,
                     "longitude": lon,
@@ -474,7 +466,7 @@ async def get_direct_weather_reply(user_message: str) -> str:
 async def fetch_pincode_info(pin: str) -> str:
     client = get_http()
     try:
-        r = await client.get(f"https://api.postalpincode.in/pincode/{pin}", timeout=4.5)
+        r = await client.get(f"[https://api.postalpincode.in/pincode/](https://api.postalpincode.in/pincode/){pin}", timeout=4.5)
         r.raise_for_status()
         data = r.json() or []
         if not data or data[0].get("Status") != "Success":
@@ -494,7 +486,7 @@ async def fetch_postoffice_by_name(place: str) -> str:
         return ""
     client = get_http()
     try:
-        r = await client.get(f"https://api.postalpincode.in/postoffice/{quote(q)}", timeout=4.5)
+        r = await client.get(f"[https://api.postalpincode.in/postoffice/](https://api.postalpincode.in/postoffice/){quote(q)}", timeout=4.5)
         r.raise_for_status()
         data = r.json() or []
         if not data or data[0].get("Status") != "Success":
@@ -533,7 +525,7 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
     client = get_http()
     try:
         r = await client.get(
-            "https://nominatim.openstreetmap.org/search",
+            "[https://nominatim.openstreetmap.org/search](https://nominatim.openstreetmap.org/search)",
             params={"q": query, "format": "json", "limit": 1},
             headers={"User-Agent": "AMBAN-AI/1.0"},
             timeout=4.0,
@@ -551,30 +543,30 @@ async def geocode_place(place: str) -> tuple[float, float, str] | None:
 async def fetch_route_info(orig: str, dest: str) -> str:
     g1, g2 = await asyncio.gather(geocode_place(orig), geocode_place(dest))
     if not g1 or not g2:
-        maps_fallback = f"https://www.google.com/maps/dir/?api=1&origin={quote(orig)}&destination={quote(dest)}&travelmode=driving"
-        return f"Verified Route: unavailable. Check Maps: {maps_fallback}"
+        maps_fallback = f"[https://www.google.com/maps/dir/?api=1&origin=](https://www.google.com/maps/dir/?api=1&origin=){quote(orig)}&destination={quote(dest)}&travelmode=driving"
+        return f"Verified Route: unavailable. Open Google Maps: {maps_fallback}"
     lat1, lon1, name1 = g1
     lat2, lon2, name2 = g2
-    maps_url = f"https://www.google.com/maps/dir/?api=1&origin={quote(name1)}&destination={quote(name2)}&travelmode=driving"
+    maps_url = f"[https://www.google.com/maps/dir/?api=1&origin=](https://www.google.com/maps/dir/?api=1&origin=){quote(name1)}&destination={quote(name2)}&travelmode=driving"
     client = get_http()
     try:
         r = await client.get(
-            f"https://router.project-osrm.org/route/v1/driving/{lon1},{lat1};{lon2},{lat2}",
+            f"[https://router.project-osrm.org/route/v1/driving/](https://router.project-osrm.org/route/v1/driving/){lon1},{lat1};{lon2},{lat2}",
             params={"overview": "false"},
             timeout=5.0,
         )
         r.raise_for_status()
         routes = r.json().get("routes") or []
         if not routes:
-            return f"Verified Route: unavailable. Check Maps: {maps_url}"
+            return f"Verified Route: unavailable. Open Google Maps: {maps_url}"
         km = routes[0]["distance"] / 1000.0
         car_min = routes[0]["duration"] / 60.0
         return (
-            f"Verified Route ({name1} -> {name2}): ~{km:.1f} km, driving ~{car_min:.0f} min. "
-            f"Check Maps for KSRTC/bus/bike/train: {maps_url}"
+            f"Verified Route ({name1} -> {name2}): ~{km:.1f} km, driving ~{car_min:.0f} min.\n"
+            f"Google Maps: {maps_url}"
         )
     except Exception:
-        return f"Verified Route: unavailable. Check Maps: {maps_url}"
+        return f"Verified Route: unavailable. Open Google Maps: {maps_url}"
 
 
 def parse_reminder_from_text(text: str) -> tuple[str, str] | None:
@@ -629,7 +621,7 @@ async def fetch_ddg_search(query: str) -> str:
     client = get_http()
     try:
         r = await client.get(
-            "https://api.duckduckgo.com/",
+            "[https://api.duckduckgo.com/](https://api.duckduckgo.com/)",
             params={"q": q, "format": "json", "no_html": 1, "skip_disambig": 1},
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=3.5,
@@ -653,15 +645,15 @@ async def get_gemini_candidates(key: str, force_refresh: bool = False) -> list[s
     forced = os.getenv("GEMINI_MODEL", "").strip().removeprefix("models/")
     defaults = [
         "gemini-2.5-flash",
-        "gemini-flash-latest",
         "gemini-2.0-flash",
         "gemini-2.0-flash-lite",
+        "gemini-flash-latest",
     ]
     if force_refresh or not CACHED_GEMINI_MODELS or (now - CACHED_GEMINI_TS) > 1800:
         client = get_http()
         discovered: list[str] = []
         try:
-            r = await client.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={key}", timeout=4.5)
+            r = await client.get(f"[https://generativelanguage.googleapis.com/v1beta/models?key=](https://generativelanguage.googleapis.com/v1beta/models?key=){key}", timeout=4.5)
             r.raise_for_status()
             models = r.json().get("models", [])
             discovered = [
@@ -694,14 +686,14 @@ async def pick_groq_models(key: str) -> list[str]:
     global CACHED_GROQ_MODEL
     forced = os.getenv("GROQ_MODEL", "").strip()
     models: list[str] = []
-    if forced:
+    if forced and "gemma2" not in forced:
         models.append(forced)
-    if CACHED_GROQ_MODEL and CACHED_GROQ_MODEL not in models:
+    if CACHED_GROQ_MODEL and "gemma2" not in CACHED_GROQ_MODEL and CACHED_GROQ_MODEL not in models:
         models.append(CACHED_GROQ_MODEL)
     for m in GROQ_SAFE_MODELS:
         if m not in models:
             models.append(m)
-    return models[:3]
+    return models[:2]
 
 
 async def ask_gemini(prompt: str, system: str, image_data: str | None = None) -> tuple[str, str]:
@@ -716,16 +708,16 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     payload = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 1200},
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048},
     }
     client = get_http()
     last_err = ""
     for idx, model in enumerate(candidates):
         if not _is_chat_gemini_model(model):
             continue
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        url = f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model}:generateContent?key={key}"
         try:
-            r = await client.post(url, json=payload, timeout=9.5)
+            r = await client.post(url, json=payload, timeout=22.0)
             if r.status_code in (400, 404, 429, 503):
                 last_err = f"{model}: HTTP {r.status_code}"
                 if r.status_code == 404 and idx == 0:
@@ -761,16 +753,15 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[s
     for model in models:
         try:
             r = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
+                "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
                 headers={"Authorization": f"Bearer {key}"},
                 json={
                     "model": model,
                     "temperature": 0.25,
-                    "frequency_penalty": 0.5,
-                    "max_tokens": 1100,
+                    "max_tokens": 2048,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
                 },
-                timeout=8.0,
+                timeout=14.0,
             )
             if r.status_code in (400, 404, 429, 503):
                 last_err = f"{model}: HTTP {r.status_code}"
@@ -808,7 +799,7 @@ async def generate_hf_image(prompt: str) -> tuple[str, str]:
         raise RuntimeError("Missing HF_TOKEN")
     client = get_http()
     headers = {"Authorization": f"Bearer {HF_TOKEN}", "Accept": "image/png"}
-    url = f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}"
+    url = f"[https://router.huggingface.co/hf-inference/models/](https://router.huggingface.co/hf-inference/models/){HF_IMAGE_MODEL}"
     r = await client.post(url, headers=headers, json={"inputs": prompt}, timeout=28.0)
     r.raise_for_status()
     ctype = (r.headers.get("content-type") or "image/png").split(";")[0]
@@ -835,8 +826,8 @@ async def generate_free_image(prompt: str) -> tuple[str, str]:
 
     encoded = quote(refined[:300])
     endpoints = [
-        f"https://gen.pollinations.ai/image/{encoded}?model=flux&width=768&height=768&nologo=true",
-        f"https://image.pollinations.ai/prompt/{encoded}?model=flux&width=768&height=768&nologo=true",
+        f"[https://gen.pollinations.ai/image/](https://gen.pollinations.ai/image/){encoded}?model=flux&width=768&height=768&nologo=true",
+        f"[https://image.pollinations.ai/prompt/](https://image.pollinations.ai/prompt/){encoded}?model=flux&width=768&height=768&nologo=true",
     ]
     headers = {"Authorization": f"Bearer {POLLINATIONS_KEY}"} if POLLINATIONS_KEY else {}
     client = get_http()
@@ -883,11 +874,11 @@ def get_memories() -> str:
 def build_system_prompt() -> str:
     ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%A, %d %B %Y, %I:%M %p IST")
     return (
-        f"You are {APP_NAME}, an accurate exam-prep and bridge-AI collaborator for Uthaman. "
+        f"You are {APP_NAME}, an accurate exam-prep, coding, and bridge-AI collaborator for Uthaman. "
         f"Current time: {ist_now}. Location: Thiruvananthapuram, Kerala, India. "
         "Rules: 1) Never fabricate PIN codes, routes, prices, weather, or live facts. "
-        "2) Use Verified India Post or Verified Route directly when provided. "
-        "3) For exam questions, give clear structured points + concise explanation. "
+        "2) Put URLs on their own line without backticks or quotes so they stay tappable. "
+        "3) Put code inside triple backticks ```lang ... ``` cleanly. "
         "4) Reply in natural Malayalam, Manglish, or English with zero filler."
     )
 
@@ -994,7 +985,7 @@ def service_worker():
 @app.get("/icon.svg")
 def icon_svg():
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+        '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 128 128">'
         '<rect width="128" height="128" rx="28" fill="#070b14"/>'
         '<circle cx="64" cy="64" r="36" fill="#10b981"/>'
         '<text x="64" y="74" text-anchor="middle" font-size="34" font-family="sans-serif" font-weight="800" fill="#03130e">AI</text>'
@@ -1270,10 +1261,14 @@ WEB_HTML = """<!doctype html>
     .pill{font-size:11px;color:var(--accent);background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.3);padding:2px 8px;border-radius:999px;margin-left:4px}
     body.busy .pill{color:var(--amber);background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.35)}
     #msgs{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:11px}
-    .msg{max-width:84%;padding:12px 15px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.58}
+    .msg{max-width:86%;padding:12px 15px;border-radius:16px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.58}
     .user{align-self:flex-end;background:linear-gradient(135deg,#2563eb,#1d4ed8);box-shadow:0 8px 20px rgba(37,99,235,.22)}
     .assistant{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--accent)}
     .assistant.error{border-left-color:var(--danger);background:rgba(127,29,29,.22)}
+    .msg a{color:#34d399;text-decoration:underline;word-break:break-all;font-weight:600}
+    .code-wrap{margin:8px 0;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#050811}
+    .code-top{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;background:rgba(255,255,255,.05);font-size:11px;color:var(--muted)}
+    .code-wrap pre{margin:0;padding:10px 12px;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.45;color:#e2e8f0;white-space:pre}
     .msg img{max-width:100%;border-radius:12px;margin-top:8px;display:block}
     .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
     .btn{background:rgba(255,255,255,.05);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:7px 10px;font-size:12px;cursor:pointer;text-decoration:none}
@@ -1357,8 +1352,45 @@ WEB_HTML = """<!doctype html>
     if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
     function setBusy(on){document.body.classList.toggle('busy',on);document.getElementById('statusPill').textContent=on?'THINKING':'LIVE';}
     function copyLink(){navigator.clipboard?.writeText(location.href);}
+    function copyText(txt,btn){navigator.clipboard?.writeText(txt);if(btn){const old=btn.textContent;btn.textContent='Copied!';setTimeout(()=>btn.textContent=old,1200);}}
     function speak(t){if(!('speechSynthesis' in window))return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(String(t||'').slice(0,600));u.lang=/[\\u0D00-\\u0D7F]/.test(t)?'ml-IN':'en-US';speechSynthesis.speak(u);}
     async function safeJson(r){const txt=await r.text();try{return JSON.parse(txt);}catch{return {detail:txt||('HTTP '+r.status)};}}
+    function appendLinkedText(parent, text){
+      const urlRe=/(https?:\\/\\/[^\\s`"'<>]+)/g;
+      let last=0, m;
+      while((m=urlRe.exec(text))!==null){
+        if(m.index>last) parent.appendChild(document.createTextNode(text.slice(last,m.index)));
+        let rawUrl=m[1], trail='';
+        while(/[.,;:!?)]$/.test(rawUrl)){trail=rawUrl.slice(-1)+trail;rawUrl=rawUrl.slice(0,-1);}
+        const a=document.createElement('a');
+        a.href=rawUrl;a.target='_blank';a.rel='noopener noreferrer';a.textContent=rawUrl;
+        parent.appendChild(a);
+        if(trail) parent.appendChild(document.createTextNode(trail));
+        last=m.index+m[0].length;
+      }
+      if(last<text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+    }
+    function renderRichContent(container, rawText){
+      const txt=String(rawText||'');
+      const fenceRe=/```([a-zA-Z0-9_-]*)\\n([\\s\\S]*?)```/g;
+      let last=0, m;
+      while((m=fenceRe.exec(txt))!==null){
+        if(m.index>last) appendLinkedText(container, txt.slice(last,m.index));
+        const lang=(m[1]||'code').trim();
+        const codeStr=m[2].replace(/\\n$/,'');
+        const wrap=document.createElement('div');wrap.className='code-wrap';
+        const top=document.createElement('div');top.className='code-top';
+        const lbl=document.createElement('span');lbl.textContent=lang.toUpperCase();
+        const cpBtn=document.createElement('button');cpBtn.type='button';cpBtn.className='btn';cpBtn.style.padding='3px 8px';cpBtn.textContent='📋 Copy Code';
+        cpBtn.onclick=()=>copyText(codeStr,cpBtn);
+        top.append(lbl,cpBtn);
+        const pre=document.createElement('pre');const code=document.createElement('code');code.textContent=codeStr;pre.appendChild(code);
+        wrap.append(top,pre);
+        container.appendChild(wrap);
+        last=m.index+m[0].length;
+      }
+      if(last<txt.length) appendLinkedText(container, txt.slice(last));
+    }
     function onPickImg(e){const f=e.target.files?.[0];if(!f)return;const rd=new FileReader();rd.onload=()=>{pendingImg=rd.result;document.getElementById('previewImg').src=pendingImg;document.getElementById('previewBar').style.display='flex';};rd.readAsDataURL(f);}
     function clearPendingImg(){pendingImg=null;document.getElementById('imgFile').value='';document.getElementById('camFile').value='';document.getElementById('previewBar').style.display='none';}
     function openStudio(){document.getElementById('studioModal').classList.add('open');}
@@ -1367,7 +1399,7 @@ WEB_HTML = """<!doctype html>
     async function loadConvs(){try{const r=await fetch('/api/convs');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');const sp=document.createElement('span');sp.textContent=c.title||'Chat';sp.style.flex='1';sp.onclick=()=>openConv(c.id);const del=document.createElement('button');del.className='del';del.textContent='✕';del.onclick=async ev=>{ev.stopPropagation();await fetch('/api/convs/'+c.id,{method:'DELETE'});if(convId===c.id)newConv();loadConvs();};d.append(sp,del);el.appendChild(d);});}catch{}}
     async function loadTasks(){try{const r=await fetch('/api/tasks');const arr=await safeJson(r);if(!Array.isArray(arr))return;const el=document.getElementById('taskList');el.innerHTML='';arr.forEach(t=>{const d=document.createElement('div');d.className='conv';d.textContent=(t.due_at?new Date(t.due_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' ':'')+t.title;d.onclick=async()=>{await fetch('/api/tasks/'+t.id,{method:'DELETE'});loadTasks();};el.appendChild(d);});}catch{}}
     async function retryLast(targetCard){
-      if(!lastUserText && !lastUserImg)return;
+      if(!lastUserText && !lastUserImg && !convId)return;
       setBusy(true);
       const w=renderMsg({role:'assistant',content:'Retrying...'});
       try{
@@ -1393,7 +1425,9 @@ WEB_HTML = """<!doctype html>
       const d=document.createElement('div');
       d.className='msg '+m.role+(isErr?' error':'');
       if(m.id)d.dataset.msgId=m.id;
-      d.textContent=m.content||'';
+      const bodyDiv=document.createElement('div');
+      renderRichContent(bodyDiv, m.content||'');
+      d.appendChild(bodyDiv);
       if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}
       if(m.role==='user'&&m.id){
         const a=document.createElement('div');a.className='acts';
@@ -1405,7 +1439,7 @@ WEB_HTML = """<!doctype html>
         const a=document.createElement('div');a.className='acts';
         if(!isErr){
           const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);
-          const cp=document.createElement('button');cp.className='btn';cp.textContent='Copy';cp.onclick=()=>navigator.clipboard?.writeText(m.content);
+          const cp=document.createElement('button');cp.className='btn';cp.textContent='Copy';cp.onclick=()=>copyText(m.content,cp);
           a.append(s,cp);
         }
         const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=()=>retryLast(d);
