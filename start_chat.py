@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import hashlib
-import json
 import os
 import re
 import sqlite3
@@ -347,7 +346,7 @@ def parse_route_query(text: str) -> tuple[str, str] | None:
     t = (text or "").strip()
     patterns = [
         r"(.+?)\s+(?:ninnu?|ninnum)\s+(.+?)\s+(?:povan|pokan|pokenda|ethra|route|vazhi)",
-        r"(.+?)\s+(?:to|->|-)\s+(.+?)(?:\s+(?:distance|km|route|ethra|dhooram|dhoooram|travel|povan))?$",
+        r"(.+?)\s+(?:to|->|-)\s+(.+?)(?:\s+(?:distance|km|route|dhooram|dhoooram|travel|povan))?$",
     ]
     low = t.lower()
     if not any(k in low for k in ("distance", "km", "route", "dhooram", "dhoooram", "povan", "pokan", "vazhi", "travel", "to ", "->")):
@@ -561,7 +560,7 @@ async def ask_gemini(prompt: str, system: str, image_data: str | None = None) ->
     payload = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 850},
+        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 900},
     }
     client = get_http()
     last_err = ""
@@ -605,7 +604,7 @@ async def ask_groq(prompt: str, system: str, has_image: bool = False) -> tuple[s
             "model": model,
             "temperature": 0.2,
             "frequency_penalty": 0.5,
-            "max_tokens": 850,
+            "max_tokens": 900,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
         },
         timeout=6.5,
@@ -697,7 +696,7 @@ def save_memory_if_explicit(message: str):
 
 def get_memories() -> str:
     conn = db()
-    rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 5").fetchall()
+    rows = conn.execute("SELECT fact FROM memories ORDER BY updated_at DESC LIMIT 6").fetchall()
     conn.close()
     return "\n".join(f"- {_row_val(r, 'fact')}" for r in rows)
 
@@ -716,7 +715,7 @@ def build_system_prompt() -> str:
 async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_data: str | None) -> tuple[str, str]:
     row = conn.execute("SELECT summary FROM convs WHERE id = ?", (conv_id,)).fetchone()
     recent = conn.execute(
-        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 6",
+        "SELECT role, content FROM msgs WHERE conv_id = ? ORDER BY created_at DESC LIMIT 8",
         (conv_id,),
     ).fetchall()
     recent = list(reversed(recent))
@@ -753,7 +752,7 @@ async def run_chat_turn(conn: DBConn, conv_id: str, user_message: str, image_dat
 
     memories = get_memories()
     summary = sanitize_summary(_row_val(row, "summary"))
-    hist_txt = "\n".join(f"{_row_val(m, 'role')}: {_row_val(m, 'content')[:300]}" for m in recent)
+    hist_txt = "\n".join(f"{_row_val(m, 'role')}: {_row_val(m, 'content')[:320]}" for m in recent)
     prompt_parts = []
     if memories:
         prompt_parts.append("Memories:\n" + memories)
@@ -783,9 +782,7 @@ def manifest():
             "display": "standalone",
             "background_color": "#0b0f17",
             "theme_color": "#10b981",
-            "icons": [
-                {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
-            ],
+            "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
         }
     )
 
@@ -812,7 +809,7 @@ def icon_svg():
 def list_convs():
     cleanup_old_chats()
     conn = db()
-    rows = conn.execute("SELECT id, title, created_at FROM convs ORDER BY created_at DESC LIMIT 40").fetchall()
+    rows = conn.execute("SELECT id, title, created_at FROM convs ORDER BY created_at DESC LIMIT 50").fetchall()
     conn.close()
     return [{"id": _row_val(r, "id"), "title": _row_val(r, "title"), "created_at": _row_val(r, "created_at")} for r in rows]
 
@@ -821,7 +818,7 @@ def list_convs():
 def list_msgs(conv_id: str):
     conn = db()
     rows = conn.execute(
-        "SELECT id, role, content, provider, image_data, created_at FROM msgs WHERE conv_id = ? ORDER BY created_at ASC LIMIT 80",
+        "SELECT id, role, content, provider, image_data, created_at FROM msgs WHERE conv_id = ? ORDER BY created_at ASC LIMIT 120",
         (conv_id,),
     ).fetchall()
     conn.close()
@@ -851,7 +848,7 @@ def delete_conv(conv_id: str):
 @app.get("/api/tasks")
 def list_tasks():
     conn = db()
-    rows = conn.execute("SELECT id, title, due_at, done, created_at FROM tasks ORDER BY created_at DESC LIMIT 40").fetchall()
+    rows = conn.execute("SELECT id, title, due_at, done, created_at FROM tasks ORDER BY created_at DESC LIMIT 50").fetchall()
     conn.close()
     return [
         {
@@ -985,9 +982,10 @@ WEB_HTML = """<!doctype html>
     *{box-sizing:border-box}
     body{margin:0;height:100dvh;display:flex;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,sans-serif}
     .wm{position:fixed;inset:0;display:grid;place-items:center;pointer-events:none;font-size:clamp(32px,8vw,72px);font-weight:900;letter-spacing:.2em;color:rgba(255,255,255,.03);transform:rotate(-16deg);z-index:0}
-    aside{width:260px;border-right:1px solid var(--line);background:rgba(18,24,38,.92);padding:12px;display:flex;flex-direction:column;gap:8px;z-index:2}
-    .conv{padding:9px 10px;border-radius:10px;cursor:pointer;font-size:13px;border:1px solid transparent}
+    aside{width:270px;border-right:1px solid var(--line);background:rgba(18,24,38,.92);padding:12px;display:flex;flex-direction:column;gap:8px;z-index:2}
+    .conv{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:8px 10px;border-radius:10px;cursor:pointer;font-size:13px;border:1px solid transparent}
     .conv:hover,.conv.active{background:rgba(16,185,129,.12);border-color:rgba(16,185,129,.35)}
+    .del{background:none;border:none;color:#fca5a5;cursor:pointer;font-size:12px}
     main{flex:1;display:flex;flex-direction:column;min-width:0;z-index:1}
     header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--line);background:rgba(11,15,23,.88);backdrop-filter:blur(10px)}
     .robot{display:flex;align-items:center;gap:10px;font-weight:800}
@@ -1002,8 +1000,8 @@ WEB_HTML = """<!doctype html>
     .acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
     .btn{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;cursor:pointer;text-decoration:none}
     .btn.primary{background:var(--accent);color:#03130e;font-weight:700;border:none}
-    form{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:var(--panel)}
-    input{flex:1;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:15px}
+    form{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:var(--panel);align-items:center}
+    input[type="text"],input:not([type]){flex:1;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:15px}
     @media(max-width:760px){aside{display:none}}
   </style>
 </head>
@@ -1025,22 +1023,25 @@ WEB_HTML = """<!doctype html>
     </header>
     <div id="msgs"></div>
     <form onsubmit="sendMsg(event)">
+      <input type="file" id="imgFile" accept="image/*" style="display:none" onchange="onPickImg(event)" />
+      <button type="button" class="btn" onclick="document.getElementById('imgFile').click()">📎</button>
       <button type="button" class="btn" id="micBtn" onclick="toggleMic()">🎤</button>
       <input id="inp" placeholder="Message AMBAN.AI or /img ..." />
       <button class="btn primary" type="submit">Send</button>
     </form>
   </main>
   <script>
-    let convId=null, rec=null, listening=false;
+    let convId=null, rec=null, listening=false, pendingImg=null;
     if('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
     function copyLink(){navigator.clipboard?.writeText(location.href);}
     function speak(t){if(!('speechSynthesis' in window))return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(String(t||'').slice(0,600));u.lang=/[\\u0D00-\\u0D7F]/.test(t)?'ml-IN':'en-US';speechSynthesis.speak(u);}
-    async function loadConvs(){const r=await fetch('/api/convs');const arr=await r.json();const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');d.textContent=c.title||'Chat';d.onclick=()=>openConv(c.id);el.appendChild(d);});}
+    function onPickImg(e){const f=e.target.files?.[0];if(!f)return;const r=new FileReader();r.onload=()=>{pendingImg=r.result;};r.readAsDataURL(f);}
+    async function loadConvs(){const r=await fetch('/api/convs');const arr=await r.json();const el=document.getElementById('convList');el.innerHTML='';arr.forEach(c=>{const d=document.createElement('div');d.className='conv'+(c.id===convId?' active':'');const sp=document.createElement('span');sp.textContent=c.title||'Chat';sp.style.flex='1';sp.onclick=()=>openConv(c.id);const del=document.createElement('button');del.className='del';del.textContent='✕';del.onclick=async ev=>{ev.stopPropagation();await fetch('/api/convs/'+c.id,{method:'DELETE'});if(convId===c.id)newConv();loadConvs();};d.append(sp,del);el.appendChild(d);});}
     async function loadTasks(){const r=await fetch('/api/tasks');const arr=await r.json();const el=document.getElementById('taskList');el.innerHTML='';arr.forEach(t=>{const d=document.createElement('div');d.className='conv';d.textContent=(t.due_at?new Date(t.due_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+' ':'')+t.title;d.onclick=async()=>{await fetch('/api/tasks/'+t.id,{method:'DELETE'});loadTasks();};el.appendChild(d);});}
     function renderMsg(m){const d=document.createElement('div');d.className='msg '+m.role;d.textContent=m.content||'';if(m.image_data){const im=document.createElement('img');im.src=m.image_data;d.appendChild(im);}if(m.role==='user'&&m.id){const a=document.createElement('div');a.className='acts';const e=document.createElement('button');e.className='btn';e.textContent='Edit';e.onclick=async()=>{const nv=prompt('Edit:',m.content);if(!nv)return;await fetch(`/api/convs/${convId}/msgs/${m.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:nv})});openConv(convId);};a.appendChild(e);d.appendChild(a);}if(m.role==='assistant'&&m.content){const a=document.createElement('div');a.className='acts';const s=document.createElement('button');s.className='btn';s.textContent='🔊 Speak';s.onclick=()=>speak(m.content);const rt=document.createElement('button');rt.className='btn';rt.textContent='↻ Retry';rt.onclick=async()=>{if(!convId||!m.id)return;await fetch(`/api/convs/${convId}/msgs/${m.id}/retry`,{method:'POST'});openConv(convId);};a.append(s,rt);if(m.image_data){const dl=document.createElement('a');dl.className='btn';dl.href=m.image_data;dl.download='amban.png';dl.textContent='⬇ Download';a.appendChild(dl);}d.appendChild(a);}const box=document.getElementById('msgs');box.appendChild(d);box.scrollTop=box.scrollHeight;return d;}
     async function openConv(id){convId=id;const r=await fetch(`/api/convs/${id}/msgs`);const arr=await r.json();document.getElementById('msgs').innerHTML='';arr.forEach(renderMsg);loadConvs();}
-    function newConv(){convId=null;document.getElementById('msgs').innerHTML='';loadConvs();}
-    async function sendMsg(e){e.preventDefault();const inp=document.getElementById('inp');const msg=inp.value.trim();if(!msg)return;inp.value='';renderMsg({role:'user',content:msg});const w=renderMsg({role:'assistant',content:'Thinking...'});document.body.classList.add('busy');try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg})});const data=await r.json();convId=data.conv_id||convId;w.remove();renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});loadConvs();loadTasks();}catch(err){w.textContent='Error: '+err.message;}finally{document.body.classList.remove('busy');}}
+    function newConv(){convId=null;pendingImg=null;document.getElementById('msgs').innerHTML='';loadConvs();}
+    async function sendMsg(e){e.preventDefault();const inp=document.getElementById('inp');const msg=inp.value.trim();if(!msg&&!pendingImg)return;const img=pendingImg;inp.value='';pendingImg=null;document.getElementById('imgFile').value='';renderMsg({role:'user',content:msg,image_data:img});const w=renderMsg({role:'assistant',content:'Thinking...'});document.body.classList.add('busy');try{const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({conv_id:convId,message:msg,image_data:img})});const data=await r.json();convId=data.conv_id||convId;w.remove();renderMsg({id:data.bot_msg_id,role:'assistant',content:data.reply,image_data:data.generated_image});loadConvs();loadTasks();}catch(err){w.textContent='Error: '+err.message;}finally{document.body.classList.remove('busy');}}
     function toggleMic(){const SR=window.SpeechRecognition||window.webkitSpeechRecognition;if(!SR)return alert('Mic not supported');if(listening&&rec){rec.stop();return;}rec=new SR();rec.lang='ml-IN';rec.onstart=()=>{listening=true;document.getElementById('micBtn').textContent='⏹️';};rec.onresult=ev=>{document.getElementById('inp').value=ev.results[0][0].transcript;};rec.onend=()=>{listening=false;document.getElementById('micBtn').textContent='🎤';};rec.start();}
     loadConvs();loadTasks();
   </script>
