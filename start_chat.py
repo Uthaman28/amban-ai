@@ -1247,8 +1247,6 @@ WEB_HTML = """<!doctype html>
 </body>
 </html>
 """
-
-
 @app.get("/", response_class=HTMLResponse)
 def web_home():
     return WEB_HTML
